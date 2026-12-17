@@ -578,7 +578,9 @@ const TASK_KEY = "taskQueueV1";
 const TASK_LOG_KEY = "taskLogV1";
 const TASK_MODE_KEY = "taskModeV1";
 const TASK_LIMIT = 200, TASK_LOG_LIMIT = 200;
-const TASK_STATUS_LABEL = {pending:"待确认", executing:"执行中", done:"已执行", cancelled:"已取消"};
+const TASK_STATUS_LABEL = {pending:"待确认", executing:"执行中", done:"已执行", cancelled:"已取消", failed:"已失败（已回滚）"};
+/* 正式基线（用户确认）：API 超时 5s；失败重试 3 次、间隔递增；日志含时间戳/错误码/原始指令 */
+const API_TIMEOUT_MS = 5000, TASK_MAX_RETRIES = 3, TASK_RETRY_BACKOFF_MS = [1000, 2000, 4000];
 let tasks = [], taskLogs = [];
 const waitMs = ms=>new Promise(r=>setTimeout(r, ms));
 
@@ -608,15 +610,17 @@ function loadTaskLogs(){
   }catch(e){ taskLogs = []; }
   return taskLogs;
 }
-function addTaskLog(text, kind){
+function addTaskLog(text, kind, code, raw){
   loadTaskLogs();
-  taskLogs.push({ts:Date.now(), text:text, kind:kind || "info"});
+  taskLogs.push({ts:Date.now(), text:text, kind:kind || "info",
+    code:code || (kind === "rejected" ? "NOT_WHITELISTED" : "OK"),
+    raw:typeof raw === "string" ? raw : ""});
   if(taskLogs.length > TASK_LOG_LIMIT) taskLogs = taskLogs.slice(-TASK_LOG_LIMIT);
   try{ store.set(TASK_LOG_KEY, JSON.stringify(taskLogs)); }catch(e){}
   renderTaskLog();
 }
 function taskCounts(){
-  const c = {pending:0, executing:0, done:0, cancelled:0};
+  const c = {pending:0, executing:0, done:0, cancelled:0, failed:0};
   tasks.forEach(t=>{ if(c[t.status] !== undefined) c[t.status]++; });
   return c;
 }
@@ -667,7 +671,8 @@ function renderTaskLog(){
     time.className = "logTime";
     time.textContent = fmtTime(l.ts).slice(5);
     li.appendChild(time);
-    li.appendChild(document.createTextNode(l.text));
+    li.appendChild(document.createTextNode("[" + (l.code || "OK") + "] " + l.text +
+      (l.raw ? "（原始指令：「" + l.raw + "」）" : "")));
     list.appendChild(li);
   });
 }
@@ -739,16 +744,16 @@ async function handleTaskCommand(text, intent, preBubble){
       };
       tasks.push(task);
       saveTasks();
-      addTaskLog("登记任务 #" + task.id.slice(-6).toUpperCase() + "：创建模块「" + task.name + "」，待确认");
+      addTaskLog("登记任务 #" + task.id.slice(-6).toUpperCase() + "：创建模块「" + task.name + "」，待确认", "info", "TASK_REGISTERED", text);
       await taskReply(
         "已登记任务：创建模块「" + task.name + "」。说「确认」执行，或说「取消」放弃。",
         "已登记任务，创建模块" + task.name + "。说确认执行，或说取消放弃。");
     }else if(intent.kind === "create_missing"){
-      addTaskLog("创建模块未给名称，未登记", "rejected");
+      addTaskLog("创建模块未给名称，未登记", "rejected", "INVALID_PARAM", text);
       await taskReply("要创建的模块叫什么名字？比如说「创建模块 登录」。",
         "要创建的模块叫什么名字？比如说，创建模块登录。");
     }else if(intent.kind === "create_invalid"){
-      addTaskLog("模块名称不合规，未登记：「" + intent.name + "」", "rejected");
+      addTaskLog("模块名称不合规，未登记：「" + intent.name + "」", "rejected", "INVALID_PARAM", text);
       await taskReply("模块名称「" + intent.name + "」不合规，我没有登记。名称只能用中文、字母、数字、空格、下划线或连字符，最长 40 个字。",
         "模块名称不合规，我没有登记。名称只能用中文、字母、数字、空格、下划线或连字符。");
     }else if(intent.kind === "query"){
@@ -776,13 +781,36 @@ async function handleTaskCommand(text, intent, preBubble){
         addTaskLog("已确认，开始执行：创建模块「" + task.name + "」");
         await taskReply("已确认，正在执行：创建模块「" + task.name + "」…",
           "已确认，正在执行创建模块" + task.name + "。");
-        await waitMs(700);
+        /* 基线：失败重试 3 次、间隔递增；最终失败回滚（释放本地登记占用）并语音告知错误位置 */
+        let execOk = false, execErr = null;
+        for(let attempt = 0; attempt <= TASK_MAX_RETRIES && !execOk; attempt++){
+          try{
+            if(attempt > 0){
+              addTaskLog("执行重试第 " + attempt + " 次：创建模块「" + task.name + "」", "info", "EXEC_RETRY", text);
+              await taskReply("执行遇到问题，正在重试（第 " + attempt + " 次）…",
+                "执行遇到问题，正在重试，第" + attempt + "次。");
+              await waitMs(TASK_RETRY_BACKOFF_MS[attempt - 1] || 4000);
+            }
+            await waitMs(700); /* 本地标记执行；接后端 API 时单次调用超时 API_TIMEOUT_MS=5000、携带 Token 鉴权 */
+            execOk = true;
+          }catch(err){ execErr = err; }
+        }
         loadTasks();
         const cur = tasks.find(t=>t.id===task.id) || task;
+        if(!execOk){
+          cur.status = "failed"; cur.updatedAt = Date.now();
+          if(!tasks.includes(cur)) tasks.push(cur);
+          saveTasks();
+          addTaskLog("执行失败已回滚：创建模块「" + cur.name + "」" +
+            (execErr ? "（" + execErr.message + "）" : ""), "rejected", "EXEC_FAILED", text);
+          await taskReply("创建失败：执行环节出错，已回滚，无残留。可以重新说「创建模块 " + cur.name + "」再试。",
+            "创建失败，执行环节出错，已回滚，无残留。");
+          return;
+        }
         cur.status = "done"; cur.updatedAt = Date.now();
         if(!tasks.includes(cur)) tasks.push(cur);
         saveTasks();
-        addTaskLog("执行完成（本地标记）：创建模块「" + cur.name + "」");
+        addTaskLog("执行完成（本地标记）：创建模块「" + cur.name + "」", "info", "TASK_DONE", text);
         await taskReply(
           "执行完成：模块「" + cur.name + "」已在本地任务队列标记为已执行。注意，这只是本地登记，没有真正创建文件或调用外部系统。",
           "执行完成。模块" + cur.name + "已在本地任务队列标记为已执行。这只是本地登记，没有真正创建文件。");
@@ -821,14 +849,14 @@ async function handleTaskCommand(text, intent, preBubble){
         "任务模式白名单指令：\n· 创建模块 登录 —— 登记任务\n· 查询状态 —— 查看队列进度\n· 确认 —— 执行最早待确认的任务\n· 取消 —— 放弃最近登记的待确认任务\n· 清空已完成任务\n其他任务类指令会被拒绝；普通聊天仍走 Agnes。",
         "任务模式支持：创建模块加名称、查询状态、确认、取消。其他任务类指令会被拒绝，普通聊天仍走 Agnes。");
     }else{ /* reject：非白名单任务类指令 */
-      addTaskLog("拒绝非白名单指令：「" + text + "」", "rejected");
+      addTaskLog("拒绝非白名单指令：「" + text + "」", "rejected", "NOT_WHITELISTED", text);
       await taskReply(
-        "「" + text + "」不在白名单里，我没有执行。任务模式只支持：创建模块加名称、查询状态、确认、取消。普通问题可以直接问我，会走 Agnes 回答。",
-        "这个指令不在白名单里，我没有执行。任务模式只支持创建模块、查询状态、确认和取消。");
+        "指令不支持：「" + text + "」不在白名单里，我没有执行。任务模式只支持：创建模块加名称、查询状态、确认、取消。普通问题可以直接问我，会走 Agnes 回答。",
+        "指令不支持。任务模式只支持创建模块、查询状态、确认和取消。");
     }
   }catch(e){
     addBubble("任务处理出错：" + e.message, "err");
-    addTaskLog("任务处理出错：" + e.message, "rejected");
+    addTaskLog("任务处理出错：" + e.message, "rejected", "EXEC_FAILED", text);
   }finally{
     busy = false;
     if(alwaysOn && $("continuous").checked && !micFailed){
