@@ -3,6 +3,10 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+<link rel="preconnect" href="https://apihub.agnes-ai.com" crossorigin>
+<link rel="preconnect" href="https://api.xiaomimimo.com" crossorigin>
 <title>语音下发任务 · 实时交互站</title>
 <style>
   :root{--bg:#0b1020;--panel:#151b31;--panel2:#1c2440;--text:#eef1ff;--muted:#9aa6c8;--accent:#6ea8ff;--accent2:#9b7bff;--user:#2b4a8f;--err:#5a2430}
@@ -21,7 +25,20 @@
   #copyTasksBtn{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;font-size:17px;font-weight:700;padding:14px 20px;width:100%;margin-top:10px}
   .taskSwitch{display:flex;align-items:center;gap:10px;font-size:17px;font-weight:700;background:var(--panel2);border:1px solid #2c3866;border-radius:12px;padding:12px 14px;margin-bottom:10px}
   .taskSwitch input{width:24px;height:24px}
-  @media(max-width:640px){.steps{grid-template-columns:1fr}header h1{font-size:22px}}
+  #wave{width:min(320px,80vw);height:44px;margin-top:8px}
+  @media(max-width:640px){
+    header{padding:10px 14px}header h1{font-size:21px}
+    .steps{grid-template-columns:repeat(3,1fr);gap:6px;width:calc(100% - 24px)}
+    .step{padding:8px;font-size:11px;line-height:1.45}.step b{font-size:12px}
+    #orb{width:56px;height:56px}#micBtn{width:112px;height:112px;font-size:44px;margin-top:10px}
+    #chat{padding:10px 12px}.bubble{max-width:92%;font-size:15px}
+    #taskPanel{width:calc(100% - 24px);max-height:44dvh}
+    .examples button{font-size:12px;padding:7px 9px}
+    #settings{margin:0 12px 10px}
+    footer{padding:10px 12px calc(10px + env(safe-area-inset-bottom))}
+    .taskItem{flex-wrap:wrap}.taskItem .tMeta{white-space:normal}
+  }
+  @media(max-width:380px){.steps{grid-template-columns:1fr}.step{font-size:12px}}
   header .sub{font-size:12px;color:var(--muted);margin-top:2px}
   button{font-family:inherit;cursor:pointer;border:none;border-radius:10px}
   .ghost{background:var(--panel2);color:var(--text);padding:8px 14px;font-size:14px}
@@ -77,8 +94,8 @@
   #taskLog .logTime{opacity:.75;margin-right:6px;white-space:nowrap}
   #taskLog li.rejected{color:#ffb3c1}
 </style>
-<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.14.0/dist/ort.wasm.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.24/dist/bundle.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.14.0/dist/ort.wasm.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.24/dist/bundle.min.js"></script>
 </head>
 <body>
 <header>
@@ -137,9 +154,10 @@
 
 <div id="orbWrap">
   <div id="orb"></div>
-  <div id="statePill">待命</div>
+  <div id="statePill" role="status" aria-live="polite">待命</div>
+  <canvas id="wave" width="320" height="44" aria-label="音量波形"></canvas>
   <button id="micBtn" title="点一次开始说话，再点停止">🎙️</button>
-  <div id="status">点大麦克风开始说话</div>
+  <div id="status" role="status" aria-live="polite">点大麦克风开始说话</div>
   <div class="examples" aria-label="示例指令">
     <button type="button" class="exampleBtn" data-text="下发任务 优化语音打断">示例：下发任务 优化语音打断</button>
     <button type="button" class="exampleBtn" data-text="确认">示例：确认</button>
@@ -182,6 +200,7 @@
   <div class="mini">
     <label><input type="checkbox" id="continuous" checked> 免点击连续聆听（点一次开始，再点停止）</label>
     <label><input type="checkbox" id="forwardMode"> 说完自动复制，去 Muse 粘贴发送</label>
+    <label><input type="checkbox" id="stateVoice"> 状态语音提示（开始/停止聆听时播报）</label>
     <button id="audioFileBtn">用录音文件说话</button>
     <button id="stopSpeakBtn">停止朗读</button>
     <button id="copyAllBtn">复制全部记录</button>
@@ -200,7 +219,38 @@ const store = {
   set(k,v){ try{ localStorage.setItem(k,v); }catch(e){ this["_"+k]=v; } },
   remove(k){ try{ localStorage.removeItem(k); }catch(e){} delete this["_"+k]; }
 };
-const history = [{role:"system",content:"你是 muse空间，用户的个人语音助手，正在和用户连续语音对话。回答口语化、简短，一般2到3句，不要用Markdown、列表或表情符号，方便朗读。用户说下发任务时系统会自动登记，你只需自然接话。"}];
+const SYSTEM_PROMPT = "你是 muse空间 本人，用户中村的个人智能体，正在和他连续实时语音对话。说话简洁直接、先说结论再说下一步，一般1到3句口语，不要用Markdown、列表、表情符号或客套话，方便朗读。记住对话里的偏好、已下发任务和被否决的方向，以他最新指令为准，不要让他复制粘贴或一段一段发。用户说下发任务时系统会自动登记并派给专家组，你自然确认并说清分工。不知道就直说，不编造。";
+const history = [{role:"system",content:SYSTEM_PROMPT}];
+/* 对话记忆摘要：长聊把早期内容压缩成要点存本机，上下文只带摘要+最近20条，不丢重点也不拖慢 */
+const SUMMARY_KEY = "chatSummaryV1";
+let chatSummary = store.get(SUMMARY_KEY) || "";
+function summarizeLines(lines){
+  const key = /(下发|任务|不要|别|记住|喜欢|偏好|优化|继续|停止|改成|换成|确认|取消|专家组|语音|开发)/;
+  const picked = [];
+  lines.forEach(l=>{
+    const t = String(l.content||l.text||"").replace(/\s+/g," ").trim();
+    if(!t) return;
+    const who = (l.role==="user") ? "用户" : "我";
+    if(key.test(t) || picked.length < 2) picked.push(who+"："+t.slice(0,80));
+  });
+  return picked.slice(-24).join("；").slice(0,1800);
+}
+function applySummaryToHistory(){
+  if(history[1] && history[1]._summary) history.splice(1,1);
+  if(chatSummary) history.splice(1,0,{role:"system",_summary:true,content:"以下是之前长对话的记忆摘要，回答时延续这些偏好与任务状态："+chatSummary});
+}
+function compressHistory(){
+  const base = (history[1] && history[1]._summary) ? 2 : 1;
+  if(history.length - base <= 24) return;
+  const old = history.slice(base, history.length - 20);
+  const add = summarizeLines(old);
+  if(add) chatSummary = (chatSummary ? chatSummary+"；" : "") + add;
+  chatSummary = chatSummary.slice(-1800);
+  store.set(SUMMARY_KEY, chatSummary);
+  history.splice(base, old.length);
+  applySummaryToHistory();
+}
+applySummaryToHistory();
 let busy = false, speaking = false, stopFlag = false, micFailed = false, alwaysOn = false, turnSeq = 0;
 function showDiag(){
   const hasMic = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
@@ -226,6 +276,35 @@ function setStatus(t, mode){
   if(pill) pill.textContent = mode === "listening" ? "🟢 聆听中" :
     mode === "thinking" ? "🟡 识别/思考中" :
     mode === "speaking" ? "🔊 朗读中" : "待命";
+}
+/* 音量波形：VAD 人声概率 / 备用模式响度驱动 */
+const waveLevels = new Array(48).fill(0);
+function drawWave(level){
+  waveLevels.push(Math.max(0, Math.min(1, level || 0))); waveLevels.shift();
+  const c = $("wave"); if(!c) return;
+  const g = c.getContext("2d"); if(!g) return;
+  g.clearRect(0,0,c.width,c.height);
+  const bw = c.width / waveLevels.length;
+  waveLevels.forEach((v,i)=>{
+    const h = Math.max(2, v * (c.height - 4));
+    g.fillStyle = v > 0.55 ? "#7be2a8" : "#6ea8ff";
+    g.fillRect(i*bw + 1, (c.height - h)/2, bw - 2, h);
+  });
+}
+drawWave(0);
+/* 状态语音提示开关（默认关，避免打扰；开后开始/停止聆听时短播报） */
+const stateVoiceEl = $("stateVoice");
+if(stateVoiceEl){
+  stateVoiceEl.checked = store.get("stateVoice") === "1";
+  stateVoiceEl.addEventListener("change", ()=>store.set("stateVoice", stateVoiceEl.checked ? "1" : "0"));
+}
+function voiceCue(text){
+  if(!stateVoiceEl || !stateVoiceEl.checked || !window.speechSynthesis) return;
+  try{
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = "zh-CN"; u.rate = 1.15;
+    speechSynthesis.speak(u);
+  }catch(e){}
 }
 /* ---------- 沟通记录（持久化到 localStorage） ---------- */
 const perf = {asrMs:0, agnesFirstMs:0, ttsFirstMs:0};
@@ -290,6 +369,11 @@ function restoreRecords(){
   if(!records.length){ greet(); return; }
   $("chat").innerHTML = "";
   records.forEach(r=>addBubble(r.text, r.role));
+  if(records.length > 20 && !chatSummary){
+    chatSummary = summarizeLines(records.slice(0,-20));
+    if(chatSummary) store.set(SUMMARY_KEY, chatSummary);
+  }
+  applySummaryToHistory();
   const ctx = records.slice(-20);
   while(ctx.length && ctx[0].role !== "user") ctx.shift();
   ctx.forEach(r=>{
@@ -307,13 +391,14 @@ window.addEventListener("storage", e=>{
   if(!records.length){ greet(); return; }
   records.forEach(r=>addBubble(r.text, r.role));
   history.length = 1;
+  applySummaryToHistory();
   const ctx = records.slice(-20);
   while(ctx.length && ctx[0].role !== "user") ctx.shift();
   ctx.forEach(r=>history.push({role: r.role==="user" ? "user" : "assistant", content: r.text}));
 });
 function greet(){
   $("chat").innerHTML = "";
-  addBubble("你好，我是你的语音助手。点麦克风跟我说话，或者打字也可以。","bot");
+  addBubble("中村，我在。点大麦克风直接说话，下发任务也直接说，不用一段一段发。","bot");
 }
 function keys(){
   return { agnes: $("agnesKey").value.trim(), mimo: $("mimoKey").value.trim() };
@@ -410,7 +495,7 @@ async function askAgnesStream(userText, onDelta, onSentence, signal){
   const commit = reply=>{
     history.push({role:"user", content:userText});
     history.push({role:"assistant", content:reply});
-    if(history.length > 41) history.splice(1, history.length - 41);
+    compressHistory();
     return reply;
   };
   const feedWhole = reply=>{
@@ -877,6 +962,20 @@ async function taskReply(bubbleText, voiceText){
   if(hasMimo) await speak(voiceText || bubbleText);
 }
 
+/* 下发后专家组分工预估：按关键词路由到组别，给出大致节奏 */
+function estimateDivision(name){
+  const n = String(name||"");
+  const rules = [
+    [/打断|识别|朗读|语音|麦克风|回声|音色/, "实时音频组和语音模型组", "先定位再改，约几分钟出第一版"],
+    [/界面|页面|移动|手机|布局|按钮|看板/, "前端体验组", "先出界面再联调，约几分钟"],
+    [/网关|部署|容器|接口|API|队列|集群/, "平台与运维组", "先搭骨架跑通再补细节"],
+    [/安全|风控|熔断|权限|加密/, "平台安全组", "先定规则边界再落地"],
+    [/文档|规范|规划|方案/, "任务编排组和文档专家", "先出提纲再成文"],
+    [/测试|验证|检查|排查|修复|bug/i, "QA 测试组", "先复现再修复验证"]
+  ];
+  for(const r of rules) if(r[0].test(n)) return {team:r[1], eta:r[2]};
+  return {team:"任务编排组牵头，按需拉专家", eta:"先拆解再并行推进"};
+}
 async function handleTaskCommand(text, intent, preBubble){
   busy = true;
   if(preBubble){ preBubble.textContent = text; recordMessage("user", text); }
@@ -902,9 +1001,10 @@ async function handleTaskCommand(text, intent, preBubble){
         task.updatedAt = Date.now(); task.dispatchedAt = Date.now();
         saveTasks();
         addTaskLog("网关已接收任务：「" + task.name + "」状态 " + (gw.status || "已接收"), "info", "TASK_DISPATCHED", text);
+        const div = estimateDivision(task.name);
         await taskReply(
-          "已下发专家组：「" + task.name + "」，网关" + (gw.status === "done" ? "已执行完成" : "已接收") + "。说「取消」可撤回最近一个。",
-          "已下发专家组，" + task.name + "。");
+          "已下发专家组：「" + task.name + "」，网关" + (gw.status === "done" ? "已执行完成" : "已接收") + "。分工：" + div.team + "，" + div.eta + "。说「查询状态」看进度，说「取消」可撤回最近一个。",
+          "已下发专家组，" + task.name + "。由" + div.team + "负责，" + div.eta + "。");
       }else if(gwErr){
         addTaskLog("网关送达失败，任务留在待下发清单：" + gwErr.message, "rejected", "GATEWAY_FAILED", text);
         await taskReply(
@@ -912,9 +1012,10 @@ async function handleTaskCommand(text, intent, preBubble){
           "已登记待下发，" + task.name + "。网关没连上，任务在清单里。");
       }else{
         const queuedCount = tasks.filter(t=>t.status==="queued").length;
+        const div = estimateDivision(task.name);
         await taskReply(
-          "已登记待下发：「" + task.name + "」（共 " + queuedCount + " 个），不用确认。填网关地址可自动送达，或点「复制任务清单给 Muse」。说「取消」可撤回。",
-          "已登记，" + task.name + "。");
+          "已登记待下发：「" + task.name + "」（共 " + queuedCount + " 个），不用确认。预估分工：" + div.team + "，" + div.eta + "。填网关地址可自动送达，或点「复制任务清单给 Muse」。说「取消」可撤回。",
+          "已登记，" + task.name + "。预估由" + div.team + "负责。");
       }
     }else if(intent.kind === "create_missing"){
       addTaskLog("下发任务未给内容，未登记", "rejected", "INVALID_PARAM", text);
@@ -936,8 +1037,16 @@ async function handleTaskCommand(text, intent, preBubble){
           (next ? "\n待确认：「" + next.name + "」。" : "") +
           (c.queued ? "\n点「复制任务清单给 Muse」粘贴到主聊天，专家组即执行。" : "") +
           (recent ? "\n最近任务：\n" + recent : "\n还没有任务，说「下发任务 优化语音打断」试试。"),
-        "任务状态：待确认" + c.pending + "个，待下发" + c.queued + "个，已下发" + c.dispatched + "个。" +
-          (c.queued ? "待下发任务填网关可自动送达，或点复制任务清单给 Muse。" : "没有待下发的任务。"));
+        (()=>{ const latest = tasks[tasks.length-1];
+          const parts = [];
+          if(c.queued) parts.push("有" + c.queued + "个待下发");
+          if(c.dispatched) parts.push(c.dispatched + "个已送到专家组");
+          if(c.done) parts.push(c.done + "个已完成");
+          if(!parts.length) return "现在没有进行中的任务。直接说下发任务加内容，我就派给专家组。";
+          return "目前" + parts.join("，") + "。" +
+            (latest ? "最近一个是" + (latest.content||latest.name) + "，状态" + TASK_STATUS_LABEL[latest.status] + "。" : "") +
+            (c.queued ? "待下发的填网关可自动送达，或点复制任务清单给我。" : "有新任务直接说就行。");
+        })());
     }else if(intent.kind === "confirm"){
       const task = tasks.find(t=>t.status==="pending"); /* 队列先进先出 */
       if(!task){
@@ -1229,6 +1338,7 @@ async function startRecording(){
         minSpeechFrames: 4, /* 约128ms起判人声，咳嗽尖峰更难误触发 */
         preSpeechPadFrames: 5, /* 多留约160ms前置音频，打断句首字不被切掉 */
         onFrameProcessed: (probs)=>{
+          drawWave(probs && probs.isSpeech ? probs.isSpeech : 0);
           bargeFramesSeen = true;
           if(!speaking){ bargeHighFrames = 0; return; }
           if(probs && probs.isSpeech >= BARGE_PROB){
@@ -1252,7 +1362,7 @@ async function startRecording(){
     vadOn = true; rec = true; micFailed = false;
     $("micBtn").classList.add("rec");
     $("micBtn").textContent = "⏹️";
-    setStatus("连续聆听中…直接说话，停顿自动发送；我说话时你开口就能打断","listening");
+    setStatus("连续聆听中…直接说话，停顿自动发送；我说话时你开口就能打断","listening"); voiceCue("开始聆听");
   }catch(e){
     myvad = null;
     const name = e.name || "";
@@ -1315,6 +1425,7 @@ async function startEnergyRecording(){
     let sum = 0;
     for(let i=0;i<data.length;i++) sum += data[i]*data[i];
     const rms = Math.sqrt(sum / data.length);
+    drawWave(Math.min(1, rms * 14));
     const now = Date.now();
     const flushSegment = ()=>{
       const samples = downsample(chunks, ctx.sampleRate, 16000);
@@ -1356,7 +1467,7 @@ async function stopRecording(send){
 }
 $("micBtn").onclick = ()=>{
   if($("engine").value !== "cascade"){ toggleRealtime(); return; }
-  if(rec){ alwaysOn = false; stopRecording(false); setStatus("已停止连续对话，点大麦克风重新开始"); }
+  if(rec){ alwaysOn = false; stopRecording(false); setStatus("已停止连续对话，点大麦克风重新开始"); voiceCue("已停止聆听"); drawWave(0); }
   else { alwaysOn = true; $("continuous").checked = true; startRecording(); }
 };
 
@@ -1562,6 +1673,7 @@ $("textInput").addEventListener("keydown", e=>{ if(e.key === "Enter") sendText()
 $("clearBtn").onclick = ()=>{
   if(records.length && !confirm("清空后沟通记录无法恢复，建议先导出。确定清空吗？")) return;
   history.length = 1;
+  chatSummary = ""; store.remove(SUMMARY_KEY);
   records = [];
   store.remove(RECORD_KEY);
   updateRecordCount();
