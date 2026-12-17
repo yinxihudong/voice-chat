@@ -82,6 +82,18 @@
   <input id="agnesKey" type="password" placeholder="填入你的 Agnes Key" autocomplete="off">
   <label>小米 MiMo API Key（sk- 开头的按量付费 Key）</label>
   <input id="mimoKey" type="password" placeholder="填入你的 MiMo Key" autocomplete="off">
+  <label>实时语音引擎</label>
+  <select id="engine">
+    <option value="cascade">Agnes + MiMo（当前，免费/低成本）</option>
+    <option value="openai">OpenAI Realtime（全双工 WebRTC）</option>
+    <option value="qwen">通义千问实时语音（全双工 WebSocket）</option>
+  </select>
+  <label>OpenAI API Key（选 OpenAI 引擎时填）</label>
+  <input id="openaiKey" type="password" placeholder="填入你的 OpenAI Key（sk- 开头）" autocomplete="off">
+  <label>阿里云百炼 API Key（选通义引擎时填）</label>
+  <input id="qwenKey" type="password" placeholder="填入你的 DashScope Key（sk- 开头）" autocomplete="off">
+  <label>通义实时端点（可选，业务空间专属地址）</label>
+  <input id="qwenEndpoint" type="text" placeholder="wss://dashscope.aliyuncs.com/api-ws/v1/realtime" autocomplete="off">
   <label>朗读音色</label>
   <select id="voice">
     <option value="mimo_default">默认音色</option>
@@ -1147,6 +1159,7 @@ async function stopRecording(send){
   setStatus("已停止聆听，点麦克风重新开始");
 }
 $("micBtn").onclick = ()=>{
+  if($("engine").value !== "cascade"){ toggleRealtime(); return; }
   if(rec && alwaysOn){ alwaysOn = false; stopRecording(false); setStatus("已停止连续聆听，点麦克风重新开始"); }
   else if(rec) stopRecording(true);
   else if(speaking) $("stopSpeakBtn").click();
@@ -1194,6 +1207,147 @@ $("audioFile").addEventListener("change", async ev=>{
     setStatus("处理失败，换一段录音再试");
   }
 });
+
+
+/* ---------- 实时语音引擎（全双工）：OpenAI Realtime / 通义千问 ---------- */
+let rt = null; // {kind, pc, dc, ws, stream, ctx, processor, audioEl, playCtx, nextPlay}
+function rtStatus(s){ setStatus(s, "listening"); }
+function rtFail(msg){
+  addBubble(msg, "err");
+  setStatus("实时引擎未启动，可切回 Agnes + MiMo 模式");
+  stopRealtime();
+}
+async function toggleRealtime(){
+  if(rt){ stopRealtime(); setStatus("已停止实时对话，点麦克风重新开始"); return; }
+  const kind = $("engine").value;
+  try{
+    if(kind === "openai") await startOpenAIRealtime();
+    else if(kind === "qwen") await startQwenRealtime();
+  }catch(e){
+    rtFail("实时引擎启动失败：" + (e.message || e.name || e) + "。请检查 Key、网络和麦克风权限，或切回 Agnes + MiMo 模式。");
+  }
+}
+function stopRealtime(){
+  if(!rt) return;
+  const r = rt; rt = null;
+  try{ r.dc && r.dc.close(); }catch(e){}
+  try{ r.pc && r.pc.close(); }catch(e){}
+  try{ r.ws && r.ws.close(); }catch(e){}
+  try{ r.processor && r.processor.disconnect(); }catch(e){}
+  try{ r.stream && r.stream.getTracks().forEach(x=>x.stop()); }catch(e){}
+  try{ r.ctx && r.ctx.close(); }catch(e){}
+  try{ r.playCtx && r.playCtx.close(); }catch(e){}
+  if(r.audioEl) r.audioEl.remove();
+  $("micBtn").classList.remove("rec"); $("micBtn").textContent = "🎙️";
+}
+/* OpenAI Realtime：浏览器 WebRTC。正式上线应由后端签发 ephemeral client secret，
+   这里为个人自用允许填自己的 Key 直连（只存本机 localStorage）。 */
+async function startOpenAIRealtime(){
+  const key = $("openaiKey").value.trim();
+  if(!key){ addBubble("还没填 OpenAI Key：在设置里填入并保存，或切回 Agnes + MiMo 模式。","err"); return; }
+  rtStatus("正在连接 OpenAI Realtime…");
+  const stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
+  const pc = new RTCPeerConnection();
+  const audioEl = document.createElement("audio");
+  audioEl.autoplay = true; document.body.appendChild(audioEl);
+  pc.ontrack = e=>{ audioEl.srcObject = e.streams[0]; };
+  stream.getTracks().forEach(tr=>pc.addTrack(tr, stream));
+  const dc = pc.createDataChannel("oai-events");
+  rt = {kind:"openai", pc, dc, stream, audioEl};
+  dc.onopen = ()=>{
+    dc.send(JSON.stringify({type:"session.update",session:{
+      instructions:"你是 muse空间 的语音助手，用简体中文口语化简洁回复，一般不超过三四句话。用户下发开发任务时，先复述确认再记录。",
+      modalities:["audio","text"],
+      input_audio_transcription:{model:"gpt-4o-mini-transcribe"},
+      turn_detection:{type:"server_vad",threshold:0.5,prefix_padding_ms:300,silence_duration_ms:600,interrupt_response:true}
+    }}));
+    rtStatus("OpenAI 全双工聆听中…直接说话，可随时打断");
+  };
+  dc.onmessage = ev=>{
+    let d; try{ d = JSON.parse(ev.data); }catch(e){ return; }
+    if(d.type === "conversation.item.input_audio_transcription.completed" && d.transcript)
+      addBubble(d.transcript, "user", true);
+    else if((d.type === "response.audio_transcript.done" || d.type === "response.output_audio_transcript.done") && d.transcript)
+      addBubble(d.transcript, "bot", true);
+    else if(d.type === "input_audio_buffer.speech_started") rtStatus("正在听你说话…");
+    else if(d.type === "error") addBubble("OpenAI 实时引擎错误：" + ((d.error && d.error.message) || "未知错误"), "err");
+  };
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  const resp = await fetch("https://api.openai.com/v1/realtime/calls?model=gpt-realtime-2.1-mini", {
+    method:"POST",
+    headers:{Authorization:"Bearer " + key, "Content-Type":"application/sdp"},
+    body:offer.sdp
+  });
+  if(!resp.ok) throw new Error("OpenAI 连接被拒（HTTP " + resp.status + "），检查 Key 是否有效、账户是否有余额/权限");
+  await pc.setRemoteDescription({type:"answer", sdp:await resp.text()});
+  $("micBtn").classList.add("rec"); $("micBtn").textContent = "⏹️";
+}
+/* 通义千问实时语音：WebSocket + PCM16。浏览器无法设置 Authorization 头，
+   部分端点需业务空间专属地址或后端中转；连接失败会中文提示。 */
+function pcm16Base64(float32){
+  const buf = new Int16Array(float32.length);
+  for(let i=0;i<float32.length;i++){ const s = Math.max(-1, Math.min(1, float32[i])); buf[i] = s * 32767; }
+  const bytes = new Uint8Array(buf.buffer);
+  let bin = ""; const CH = 8192;
+  for(let i=0;i<bytes.length;i+=CH) bin += String.fromCharCode.apply(null, bytes.subarray(i, i+CH));
+  return btoa(bin);
+}
+function playPcm16Base64(b64, rate){
+  if(!rt) return;
+  if(!rt.playCtx){ rt.playCtx = new (window.AudioContext || window.webkitAudioContext)(); rt.nextPlay = 0; }
+  const bin = atob(b64), bytes = new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++) bytes[i] = bin.charCodeAt(i);
+  const int16 = new Int16Array(bytes.buffer);
+  const buf = rt.playCtx.createBuffer(1, int16.length, rate || 24000);
+  const ch = buf.getChannelData(0);
+  for(let i=0;i<int16.length;i++) ch[i] = int16[i] / 32768;
+  const src = rt.playCtx.createBufferSource(); src.buffer = buf;
+  src.connect(rt.playCtx.destination);
+  const now = rt.playCtx.currentTime;
+  rt.nextPlay = Math.max(now, rt.nextPlay || 0);
+  src.start(rt.nextPlay); rt.nextPlay += buf.duration;
+}
+async function startQwenRealtime(){
+  const key = $("qwenKey").value.trim();
+  if(!key){ addBubble("还没填阿里云百炼 Key：在设置里填入并保存，或切回 Agnes + MiMo 模式。","err"); return; }
+  const base = ($("qwenEndpoint").value.trim() || "wss://dashscope.aliyuncs.com/api-ws/v1/realtime");
+  const url = base + (base.includes("?") ? "&" : "?") + "model=qwen3.8-omni-flash-realtime";
+  rtStatus("正在连接通义千问实时语音…");
+  const stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
+  const ws = new WebSocket(url, ["bearer." + key]);
+  rt = {kind:"qwen", ws, stream};
+  ws.onopen = ()=>{
+    ws.send(JSON.stringify({type:"session.update",session:{
+      modalities:["text","audio"],
+      instructions:"你是 muse空间 的语音助手，用简体中文口语化简洁回复，一般不超过三四句话。",
+      input_audio_format:"pcm", output_audio_format:"pcm",
+      turn_detection:{type:"server_vad",threshold:0.5,silence_duration_ms:600}
+    }}));
+    rtStatus("通义全双工聆听中…直接说话，可随时打断");
+    $("micBtn").classList.add("rec"); $("micBtn").textContent = "⏹️";
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    rt.ctx = ctx;
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    rt.processor = proc;
+    proc.onaudioprocess = ev=>{
+      if(!rt || ws.readyState !== 1) return;
+      const samples = downsample([ev.inputBuffer.getChannelData(0)], ctx.sampleRate, 16000);
+      ws.send(JSON.stringify({type:"input_audio_buffer.append", audio:pcm16Base64(samples)}));
+    };
+    src.connect(proc); proc.connect(ctx.destination);
+  };
+  ws.onmessage = ev=>{
+    let d; try{ d = JSON.parse(ev.data); }catch(e){ return; }
+    if(d.type === "response.audio.delta" && d.delta) playPcm16Base64(d.delta, 24000);
+    else if(d.type === "response.audio_transcript.done" && d.transcript) addBubble(d.transcript, "bot", true);
+    else if(d.type === "conversation.item.input_audio_transcription.completed" && d.transcript) addBubble(d.transcript, "user", true);
+    else if(d.type === "error") addBubble("通义实时引擎错误：" + ((d.error && d.error.message) || JSON.stringify(d)), "err");
+  };
+  ws.onerror = ()=>{ if(rt && rt.kind === "qwen") rtFail("通义实时语音连接失败：浏览器无法携带鉴权头时需填写业务空间专属端点，或用后端中转。可先切回 Agnes + MiMo 模式。"); };
+  ws.onclose = ()=>{ if(rt && rt.kind === "qwen"){ stopRealtime(); setStatus("通义实时连接已关闭，点麦克风重新开始"); } };
+}
 
 /* ---------- 打字与设置 ---------- */
 function sendText(){
@@ -1250,6 +1404,10 @@ function saveKeys(showMsg){
   store.set("agnesKey", $("agnesKey").value.trim());
   store.set("mimoKey", $("mimoKey").value.trim());
   store.set("voice", $("voice").value);
+  store.set("engine", $("engine").value);
+  store.set("openaiKey", $("openaiKey").value.trim());
+  store.set("qwenKey", $("qwenKey").value.trim());
+  store.set("qwenEndpoint", $("qwenEndpoint").value.trim());
   if(showMsg){
     $("testResult").textContent = "已保存到本机浏览器。";
     $("settings").classList.remove("open");
@@ -1257,7 +1415,7 @@ function saveKeys(showMsg){
   }
 }
 $("saveBtn").onclick = ()=>saveKeys(true);
-["agnesKey","mimoKey","voice"].forEach(id=>$(id).addEventListener("change", ()=>saveKeys(false)));
+["agnesKey","mimoKey","voice","engine","openaiKey","qwenKey","qwenEndpoint"].forEach(id=>$(id).addEventListener("change", ()=>saveKeys(false)));
 $("testBtn").onclick = async ()=>{
   if(!needKeys()) return;
   saveKeys(false);
@@ -1286,9 +1444,13 @@ $("testBtn").onclick = async ()=>{
 $("agnesKey").value = store.get("agnesKey");
 $("mimoKey").value = store.get("mimoKey");
 if(store.get("voice")) $("voice").value = store.get("voice");
+if(store.get("engine")) $("engine").value = store.get("engine");
+$("openaiKey").value = store.get("openaiKey");
+$("qwenKey").value = store.get("qwenKey");
+$("qwenEndpoint").value = store.get("qwenEndpoint");
 restoreRecords();
 showDiag();
-if(!keys().agnes || !keys().mimo){
+if($("engine").value === "cascade" && (!keys().agnes || !keys().mimo)){
   $("settings").classList.add("open");
   setStatus("先在设置里填入两个 Key 并保存");
 }
