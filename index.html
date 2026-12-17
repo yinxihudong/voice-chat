@@ -45,6 +45,25 @@
   .mini label{display:flex;gap:5px;align-items:center}
   #diag{margin-top:6px;font-size:12px;color:var(--muted);text-align:center;padding:0 16px;line-height:1.6}
   #diag.warn{color:#ffb3c1}
+  /* ---------- 任务分发模式 ---------- */
+  #taskPanel{display:none;width:calc(100% - 36px);max-width:760px;margin:0 auto 10px;background:var(--panel);border:1px solid #26305a;border-radius:14px;padding:12px 14px;max-height:38dvh;overflow-y:auto}
+  #taskPanel.open{display:block}
+  #taskPanel .taskHead{display:flex;align-items:center;justify-content:space-between;gap:10px}
+  #taskPanel .taskHead h2{font-size:15px;font-weight:600}
+  #taskCount{font-size:12px;color:var(--muted);margin-left:8px;font-weight:400}
+  #taskPanel .taskHint{font-size:12px;color:var(--muted);line-height:1.6;margin:6px 0 10px}
+  #taskList{list-style:none;display:flex;flex-direction:column;gap:7px}
+  .taskItem{display:flex;align-items:center;gap:9px;background:var(--panel2);border-radius:10px;padding:8px 11px;font-size:14px;line-height:1.5}
+  .taskItem .tName{flex:1;min-width:0;word-break:break-word}
+  .taskItem .tMeta{font-size:11px;color:var(--muted);white-space:nowrap}
+  .taskBadge{flex:0 0 auto;font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid currentColor;white-space:nowrap}
+  .taskBadge.pending{color:#ffd479}.taskBadge.executing{color:#6ea8ff}
+  .taskBadge.done{color:#7be2a8}.taskBadge.cancelled{color:var(--muted)}
+  .taskEmpty{font-size:13px;color:var(--muted);padding:4px 2px}
+  #taskPanel .logTitle{font-size:13px;font-weight:600;margin:12px 0 6px}
+  #taskLog{list-style:none;display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted);line-height:1.55}
+  #taskLog .logTime{opacity:.75;margin-right:6px;white-space:nowrap}
+  #taskLog li.rejected{color:#ffb3c1}
 </style>
 <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.14.0/dist/ort.wasm.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.24/dist/bundle.min.js"></script>
@@ -91,6 +110,17 @@
 
 <main id="chat"></main>
 
+<section id="taskPanel" aria-label="任务队列">
+  <div class="taskHead">
+    <h2>任务队列<span id="taskCount"></span></h2>
+    <button class="ghost" id="clearDoneTasksBtn">清空已完成/已取消</button>
+  </div>
+  <div class="taskHint">白名单指令：说「创建模块 登录」登记任务，再说「确认」执行或「取消」放弃；说「查询状态」查看进度。非白名单的任务类指令会被拒绝。普通聊天仍走 Agnes。任务只登记在本机浏览器（localStorage），不会真正创建文件或调用外部系统。</div>
+  <ul id="taskList"></ul>
+  <div class="logTitle">任务日志</div>
+  <ul id="taskLog"></ul>
+</section>
+
 <footer>
   <div class="controls">
     <button id="micBtn" title="说话">🎙️</button>
@@ -100,6 +130,7 @@
   <div class="mini">
     <label><input type="checkbox" id="continuous" checked> 免点击连续聆听（点一次开始，再点停止）</label>
     <label><input type="checkbox" id="forwardMode"> 说完自动复制，去 Muse 粘贴发送</label>
+    <label><input type="checkbox" id="taskMode"> 任务分发模式（创建模块/查询状态/确认/取消）</label>
     <button id="audioFileBtn">用录音文件说话</button>
     <button id="stopSpeakBtn">停止朗读</button>
     <button id="copyAllBtn">复制全部记录</button>
@@ -538,9 +569,317 @@ $("stopSpeakBtn").onclick = ()=>{
   setStatus(alwaysOn ? "已停止，继续聆听中…" : "已停止");
 };
 
+/* ---------- 任务分发模式（本地任务队列 + 白名单指令） ----------
+   白名单：创建模块 X / 查询状态 / 确认 / 取消（及任务帮助、清空已完成任务）。
+   非白名单的任务类指令明确拒绝；普通聊天返回 null，仍走 Agnes。
+   队列与日志只存本机 localStorage（独立键，不影响 chatRecordsV1），
+   「执行」只是本地标记，不创建文件、不调用外部系统。 */
+const TASK_KEY = "taskQueueV1";
+const TASK_LOG_KEY = "taskLogV1";
+const TASK_MODE_KEY = "taskModeV1";
+const TASK_LIMIT = 200, TASK_LOG_LIMIT = 200;
+const TASK_STATUS_LABEL = {pending:"待确认", executing:"执行中", done:"已执行", cancelled:"已取消"};
+let tasks = [], taskLogs = [];
+const waitMs = ms=>new Promise(r=>setTimeout(r, ms));
+
+function loadTasks(){
+  try{
+    const arr = JSON.parse(store.get(TASK_KEY) || "[]");
+    tasks = Array.isArray(arr) ? arr.filter(t=>t && typeof t.id==="string" &&
+      typeof t.name==="string" && TASK_STATUS_LABEL[t.status]) : [];
+  }catch(e){ tasks = []; }
+  return tasks;
+}
+function saveTasks(){
+  if(tasks.length > TASK_LIMIT){
+    /* 超限先丢最旧的已完成/已取消，待确认任务尽量保留 */
+    const keep = tasks.filter(t=>t.status==="pending" || t.status==="executing");
+    const rest = tasks.filter(t=>t.status!=="pending" && t.status!=="executing");
+    tasks = rest.slice(-Math.max(0, TASK_LIMIT - keep.length)).concat(keep)
+      .sort((a,b)=>(a.createdAt||0)-(b.createdAt||0));
+  }
+  try{ store.set(TASK_KEY, JSON.stringify(tasks)); }catch(e){}
+  renderTasks();
+}
+function loadTaskLogs(){
+  try{
+    const arr = JSON.parse(store.get(TASK_LOG_KEY) || "[]");
+    taskLogs = Array.isArray(arr) ? arr.filter(l=>l && typeof l.text==="string") : [];
+  }catch(e){ taskLogs = []; }
+  return taskLogs;
+}
+function addTaskLog(text, kind){
+  loadTaskLogs();
+  taskLogs.push({ts:Date.now(), text:text, kind:kind || "info"});
+  if(taskLogs.length > TASK_LOG_LIMIT) taskLogs = taskLogs.slice(-TASK_LOG_LIMIT);
+  try{ store.set(TASK_LOG_KEY, JSON.stringify(taskLogs)); }catch(e){}
+  renderTaskLog();
+}
+function taskCounts(){
+  const c = {pending:0, executing:0, done:0, cancelled:0};
+  tasks.forEach(t=>{ if(c[t.status] !== undefined) c[t.status]++; });
+  return c;
+}
+function renderTasks(){
+  const list = $("taskList");
+  if(!list) return;
+  const c = taskCounts();
+  $("taskCount").textContent = "待确认 " + c.pending + " · 执行中 " + c.executing +
+    " · 已执行 " + c.done + " · 已取消 " + c.cancelled;
+  list.innerHTML = "";
+  if(!tasks.length){
+    const li = document.createElement("li");
+    li.className = "taskEmpty";
+    li.textContent = "还没有任务。说「创建模块 登录」试试。";
+    list.appendChild(li);
+    return;
+  }
+  tasks.slice().reverse().forEach(t=>{
+    const li = document.createElement("li");
+    li.className = "taskItem";
+    const badge = document.createElement("span");
+    badge.className = "taskBadge " + t.status;
+    badge.textContent = TASK_STATUS_LABEL[t.status];
+    const name = document.createElement("span");
+    name.className = "tName";
+    name.textContent = "创建模块「" + t.name + "」";
+    const meta = document.createElement("span");
+    meta.className = "tMeta";
+    meta.textContent = "#" + t.id.slice(-6).toUpperCase() + " " + fmtTime(t.updatedAt || t.createdAt).slice(5,16);
+    li.appendChild(badge); li.appendChild(name); li.appendChild(meta);
+    list.appendChild(li);
+  });
+}
+function renderTaskLog(){
+  const list = $("taskLog");
+  if(!list) return;
+  list.innerHTML = "";
+  if(!taskLogs.length){
+    const li = document.createElement("li");
+    li.textContent = "暂无日志。";
+    list.appendChild(li);
+    return;
+  }
+  taskLogs.slice().reverse().forEach(l=>{
+    const li = document.createElement("li");
+    if(l.kind === "rejected") li.className = "rejected";
+    const time = document.createElement("span");
+    time.className = "logTime";
+    time.textContent = fmtTime(l.ts).slice(5);
+    li.appendChild(time);
+    li.appendChild(document.createTextNode(l.text));
+    list.appendChild(li);
+  });
+}
+function clearFinishedTasks(){
+  loadTasks();
+  const before = tasks.length;
+  tasks = tasks.filter(t=>t.status==="pending" || t.status==="executing");
+  saveTasks();
+  return before - tasks.length;
+}
+
+/* 指令解析：返回意图对象；普通聊天返回 null（继续走 Agnes） */
+function parseTaskCommand(raw){
+  const clean = String(raw || "").trim().replace(/[。！？!?]+$/,"").trim();
+  if(!clean) return null;
+  const stripped = clean.replace(/^(请帮我|麻烦帮我|帮我|麻烦|请)[，,、\s]*/,"");
+  const compact = stripped.replace(/\s+/g,"");
+  /* 精确白名单指令 */
+  if(/^(确认|确定|同意|确认执行|就这样执行|好的确认|好确认)$/.test(compact)) return {kind:"confirm"};
+  if(/^(取消|取消任务|撤销|不要了|算了)$/.test(compact)) return {kind:"cancel"};
+  if(/^(查询|查看)?(任务)?(状态|进度)$/.test(compact) ||
+     /^(查看|列出|查询)?任务(列表)?$/.test(compact)) return {kind:"query"};
+  if(/^(任务帮助|指令列表|支持什么指令|有哪些指令|任务指令)$/.test(compact)) return {kind:"help"};
+  if(/^清空(已完成|完成|已取消)(任务)?$/.test(compact)) return {kind:"clear_done"};
+  /* 提问类不算指令，交回普通聊天（如「怎么删除文件？」） */
+  if(/[?？]$/.test(String(raw).trim()) ||
+     /^(怎么|如何|为什么|什么是|能不能|可不可以)/.test(stripped)) return null;
+  /* 创建模块 X */
+  const create = stripped.match(/^(?:创建|新建|添加|开发|做|写)(?:一个|个)?模块[\s:：,，、]*(?:叫|名为|名称是|命名为)?\s*(.*)$/);
+  if(create){
+    const name = create[1].trim().replace(/[。！？!?，,、；;：:]+$/,"").replace(/模块$/,"").trim();
+    if(!name) return {kind:"create_missing"};
+    if(name.length > 40 || !/^[\u4e00-\u9fa5A-Za-z0-9 _\-·]+$/.test(name)) return {kind:"create_invalid", name:name};
+    return {kind:"create", name:name};
+  }
+  /* 取消指定任务：取消任务 登录 / 取消模块 登录 */
+  const cancelNamed = stripped.match(/^(?:取消|撤销)(?:任务|模块)\s*(.+)$/);
+  if(cancelNamed) return {kind:"cancel", name:cancelNamed[1].trim()};
+  /* 非白名单的任务类指令：明确拒绝，不执行 */
+  const taskLike =
+    /^(创建|新建|添加)(?!模块)/.test(stripped) ||                 /* 创建文件/账号等 */
+    /^(删除|移除|部署|发布|执行|运行|发送|修改|编辑|安装|卸载|重启|关机|移动|重命名|上传|下载)/.test(stripped) ||
+    /(删除|删掉|格式化|执行命令|运行命令|运行脚本|发送邮件|发邮件|付款|转账|部署到|发布到)/.test(stripped) ||
+    /^(任务[:：]|分发任务|派发任务|分配任务)/.test(stripped);
+  if(taskLike) return {kind:"reject"};
+  return null;
+}
+
+/* 任务回复：气泡+记录，语音复用现有 speak()（MiMo TTS）；没填 MiMo Key 时只有文字 */
+async function taskReply(bubbleText, voiceText){
+  const hasMimo = !!keys().mimo;
+  addBubble(hasMimo ? bubbleText : bubbleText + "\n（未填 MiMo Key，本次只有文字反馈）", "bot", true);
+  if(hasMimo) await speak(voiceText || bubbleText);
+}
+
+async function handleTaskCommand(text, intent, preBubble){
+  busy = true;
+  if(preBubble){ preBubble.textContent = text; recordMessage("user", text); }
+  else addBubble(text, "user", true);
+  setStatus("任务模式处理中…", "thinking");
+  loadTasks();
+  try{
+    if(intent.kind === "create"){
+      const now = Date.now();
+      const task = {
+        id: "t" + now.toString(36) + Math.random().toString(36).slice(2,6),
+        type: "create_module", name: intent.name, status: "pending",
+        createdAt: now, updatedAt: now
+      };
+      tasks.push(task);
+      saveTasks();
+      addTaskLog("登记任务 #" + task.id.slice(-6).toUpperCase() + "：创建模块「" + task.name + "」，待确认");
+      await taskReply(
+        "已登记任务：创建模块「" + task.name + "」。说「确认」执行，或说「取消」放弃。",
+        "已登记任务，创建模块" + task.name + "。说确认执行，或说取消放弃。");
+    }else if(intent.kind === "create_missing"){
+      addTaskLog("创建模块未给名称，未登记", "rejected");
+      await taskReply("要创建的模块叫什么名字？比如说「创建模块 登录」。",
+        "要创建的模块叫什么名字？比如说，创建模块登录。");
+    }else if(intent.kind === "create_invalid"){
+      addTaskLog("模块名称不合规，未登记：「" + intent.name + "」", "rejected");
+      await taskReply("模块名称「" + intent.name + "」不合规，我没有登记。名称只能用中文、字母、数字、空格、下划线或连字符，最长 40 个字。",
+        "模块名称不合规，我没有登记。名称只能用中文、字母、数字、空格、下划线或连字符。");
+    }else if(intent.kind === "query"){
+      const c = taskCounts();
+      const next = tasks.find(t=>t.status==="pending");
+      const recent = tasks.slice(-5).reverse()
+        .map(t=>"· [" + TASK_STATUS_LABEL[t.status] + "] 创建模块「" + t.name + "」").join("\n");
+      addTaskLog("查询状态：待确认 " + c.pending + "，已执行 " + c.done + "，已取消 " + c.cancelled);
+      await taskReply(
+        "任务状态：待确认 " + c.pending + " 个，执行中 " + c.executing + " 个，已执行 " + c.done +
+          " 个，已取消 " + c.cancelled + " 个。" +
+          (next ? "\n下一个待确认：创建模块「" + next.name + "」，说「确认」执行。" : "") +
+          (recent ? "\n最近任务：\n" + recent : "\n还没有任务，说「创建模块 登录」试试。"),
+        "任务状态：待确认" + c.pending + "个，已执行" + c.done + "个，已取消" + c.cancelled + "个。" +
+          (next ? "下一个待确认是创建模块" + next.name + "，说确认执行。" : "没有待确认的任务。"));
+    }else if(intent.kind === "confirm"){
+      const task = tasks.find(t=>t.status==="pending"); /* 队列先进先出 */
+      if(!task){
+        addTaskLog("收到确认，但没有待确认任务");
+        await taskReply("没有待确认的任务。先说「创建模块」加名称登记一个吧。",
+          "没有待确认的任务。先说创建模块加名称，登记一个吧。");
+      }else{
+        task.status = "executing"; task.updatedAt = Date.now();
+        saveTasks();
+        addTaskLog("已确认，开始执行：创建模块「" + task.name + "」");
+        await taskReply("已确认，正在执行：创建模块「" + task.name + "」…",
+          "已确认，正在执行创建模块" + task.name + "。");
+        await waitMs(700);
+        loadTasks();
+        const cur = tasks.find(t=>t.id===task.id) || task;
+        cur.status = "done"; cur.updatedAt = Date.now();
+        if(!tasks.includes(cur)) tasks.push(cur);
+        saveTasks();
+        addTaskLog("执行完成（本地标记）：创建模块「" + cur.name + "」");
+        await taskReply(
+          "执行完成：模块「" + cur.name + "」已在本地任务队列标记为已执行。注意，这只是本地登记，没有真正创建文件或调用外部系统。",
+          "执行完成。模块" + cur.name + "已在本地任务队列标记为已执行。这只是本地登记，没有真正创建文件。");
+      }
+    }else if(intent.kind === "cancel"){
+      let task = null;
+      if(intent.name){
+        const wanted = intent.name.replace(/\s+/g,"").toLowerCase();
+        task = tasks.filter(t=>t.status==="pending").reverse()
+          .find(t=>t.name.replace(/\s+/g,"").toLowerCase()===wanted ||
+                   t.id.slice(-6).toLowerCase()===wanted) || null;
+      }else{
+        task = tasks.filter(t=>t.status==="pending").pop() || null; /* 取消最近登记的 */
+      }
+      if(!task){
+        addTaskLog("收到取消，但没有匹配的待确认任务");
+        await taskReply(intent.name
+            ? "没有找到待确认的任务「" + intent.name + "」，说「查询状态」看看现有任务。"
+            : "没有待确认的任务可以取消。",
+          intent.name ? "没有找到这个待确认任务。说查询状态看看现有任务。" : "没有待确认的任务可以取消。");
+      }else{
+        task.status = "cancelled"; task.updatedAt = Date.now();
+        saveTasks();
+        addTaskLog("已取消任务：创建模块「" + task.name + "」");
+        await taskReply("已取消任务：创建模块「" + task.name + "」。",
+          "已取消任务，创建模块" + task.name + "。");
+      }
+    }else if(intent.kind === "clear_done"){
+      const n = clearFinishedTasks();
+      addTaskLog("清空已完成/已取消任务 " + n + " 个");
+      await taskReply(n ? "已清空 " + n + " 个已完成/已取消的任务。" : "没有已完成或已取消的任务可清空。",
+        n ? "已清空" + n + "个已完成或已取消的任务。" : "没有已完成或已取消的任务可清空。");
+    }else if(intent.kind === "help"){
+      addTaskLog("查看任务指令帮助");
+      await taskReply(
+        "任务模式白名单指令：\n· 创建模块 登录 —— 登记任务\n· 查询状态 —— 查看队列进度\n· 确认 —— 执行最早待确认的任务\n· 取消 —— 放弃最近登记的待确认任务\n· 清空已完成任务\n其他任务类指令会被拒绝；普通聊天仍走 Agnes。",
+        "任务模式支持：创建模块加名称、查询状态、确认、取消。其他任务类指令会被拒绝，普通聊天仍走 Agnes。");
+    }else{ /* reject：非白名单任务类指令 */
+      addTaskLog("拒绝非白名单指令：「" + text + "」", "rejected");
+      await taskReply(
+        "「" + text + "」不在白名单里，我没有执行。任务模式只支持：创建模块加名称、查询状态、确认、取消。普通问题可以直接问我，会走 Agnes 回答。",
+        "这个指令不在白名单里，我没有执行。任务模式只支持创建模块、查询状态、确认和取消。");
+    }
+  }catch(e){
+    addBubble("任务处理出错：" + e.message, "err");
+    addTaskLog("任务处理出错：" + e.message, "rejected");
+  }finally{
+    busy = false;
+    if(alwaysOn && $("continuous").checked && !micFailed){
+      setStatus("任务模式聆听中…说指令，或直接聊天", "listening");
+      setTimeout(startRecording, 300);
+    }else{
+      setStatus("任务模式：说「创建模块 登录」，或直接聊天");
+    }
+  }
+}
+
+/* 任务模式开关与面板初始化 */
+(function initTaskMode(){
+  loadTasks();
+  /* 上次关页面时卡在「执行中」的任务恢复为待确认，避免假死 */
+  let recovered = false;
+  tasks.forEach(t=>{ if(t.status==="executing"){ t.status="pending"; t.updatedAt=Date.now(); recovered=true; } });
+  if(recovered) saveTasks(); else renderTasks();
+  loadTaskLogs(); renderTaskLog();
+  const toggle = $("taskMode");
+  toggle.checked = store.get(TASK_MODE_KEY) === "1";
+  $("taskPanel").classList.toggle("open", toggle.checked);
+  toggle.addEventListener("change", ()=>{
+    store.set(TASK_MODE_KEY, toggle.checked ? "1" : "0");
+    $("taskPanel").classList.toggle("open", toggle.checked);
+    if(toggle.checked){
+      loadTasks(); renderTasks(); loadTaskLogs(); renderTaskLog();
+      setStatus("任务分发模式已开启：说「创建模块 登录」，普通聊天仍走 Agnes");
+    }else{
+      setStatus("任务分发模式已关闭，回到普通语音对话");
+    }
+  });
+  $("clearDoneTasksBtn").onclick = ()=>{
+    const n = clearFinishedTasks();
+    addTaskLog("手动清空已完成/已取消任务 " + n + " 个");
+    setStatus(n ? "已清空 " + n + " 个已完成/已取消的任务" : "没有已完成或已取消的任务可清空");
+  };
+  window.addEventListener("storage", e=>{
+    if(e.key === TASK_KEY){ loadTasks(); renderTasks(); }
+    if(e.key === TASK_LOG_KEY){ loadTaskLogs(); renderTaskLog(); }
+  });
+})();
+
 /* ---------- 对话主流程 ---------- */
 async function handleUserText(text, preBubble){
   if(busy || !text) return;
+  if($("taskMode").checked){
+    const intent = parseTaskCommand(text);
+    if(intent){ await handleTaskCommand(text, intent, preBubble); return; }
+    /* 普通聊天不拦截，继续走 Agnes（任务指令优先于 forwardMode 自动复制） */
+  }
   if(!needKeys()) return;
   busy = true;
   if(preBubble){ preBubble.textContent = text; recordMessage("user", text); }
