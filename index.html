@@ -40,7 +40,7 @@
   #micBtn.rec{background:linear-gradient(135deg,#ff7b7b,#d63f5a)}
   #textInput{flex:1;background:var(--panel);border:1px solid #2c3866;border-radius:12px;color:var(--text);padding:13px 14px;font-size:15px;min-width:0}
   #sendBtn{flex:0 0 auto}
-  .mini{max-width:760px;margin:8px auto 0;display:flex;gap:14px;justify-content:center;font-size:13px;color:var(--muted)}
+  .mini{max-width:760px;margin:8px auto 0;display:flex;flex-wrap:wrap;gap:8px 14px;justify-content:center;font-size:13px;color:var(--muted)}
   .mini button{background:none;color:var(--muted);font-size:13px}
   .mini label{display:flex;gap:5px;align-items:center}
   #diag{margin-top:6px;font-size:12px;color:var(--muted);text-align:center;padding:0 16px;line-height:1.6}
@@ -102,6 +102,8 @@
     <label><input type="checkbox" id="forwardMode"> 说完自动复制，去 Muse 粘贴发送</label>
     <button id="audioFileBtn">用录音文件说话</button>
     <button id="stopSpeakBtn">停止朗读</button>
+    <button id="copyAllBtn">复制全部记录</button>
+    <button id="exportBtn">导出记录</button>
     <button id="clearBtn">清空对话</button>
   </div>
   <input type="file" id="audioFile" accept="audio/*" capture style="display:none">
@@ -112,7 +114,8 @@
 const $ = id => document.getElementById(id);
 const store = {
   get(k){ try{ return localStorage.getItem(k) || ""; }catch(e){ return this["_"+k] || ""; } },
-  set(k,v){ try{ localStorage.setItem(k,v); }catch(e){ this["_"+k]=v; } }
+  set(k,v){ try{ localStorage.setItem(k,v); }catch(e){ this["_"+k]=v; } },
+  remove(k){ try{ localStorage.removeItem(k); }catch(e){} delete this["_"+k]; }
 };
 const history = [{role:"system",content:"你是一个亲切的中文语音助手。回答要口语化、简短，一般2到3句，不要用Markdown、列表或表情符号，方便朗读。"}];
 let busy = false, speaking = false, stopFlag = false, micFailed = false, alwaysOn = false;
@@ -137,13 +140,65 @@ function setStatus(t, mode){
   $("status").textContent = t;
   $("orb").className = mode || "";
 }
-function addBubble(text, cls){
+/* ---------- 沟通记录（持久化到 localStorage） ---------- */
+const RECORD_KEY = "chatRecordsV1";
+const RECORD_LIMIT = 500;
+let records = [];
+function saveRecords(){
+  let arr = records.slice(-RECORD_LIMIT);
+  let json = JSON.stringify(arr);
+  while(json.length > 750000 && arr.length > 10){
+    arr = arr.slice(Math.ceil(arr.length/4));
+    json = JSON.stringify(arr);
+  }
+  records = arr;
+  try{ store.set(RECORD_KEY, json); }catch(e){}
+}
+function loadRecords(){
+  try{
+    const raw = store.get(RECORD_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    records = Array.isArray(arr) ? arr.filter(r=>r && (r.role==="user"||r.role==="bot") && typeof r.text==="string") : [];
+  }catch(e){ records = []; }
+  return records;
+}
+function recordMessage(role, text){
+  records.push({role:role, text:text, ts:Date.now()});
+  if(records.length > RECORD_LIMIT) records = records.slice(-RECORD_LIMIT);
+  saveRecords();
+}
+function fmtTime(ts){
+  const d = new Date(ts || Date.now());
+  const pad = n => String(n).padStart(2,"0");
+  return d.getFullYear() + "-" + pad(d.getMonth()+1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+}
+function formatRecords(){
+  const lines = ["语音对话记录（导出于 " + fmtTime(Date.now()) + "）", ""];
+  records.forEach(r=>{
+    lines.push("[" + fmtTime(r.ts) + "] " + (r.role==="user" ? "我" : "助手") + "：" + r.text);
+  });
+  return lines.join("\n");
+}
+function addBubble(text, cls, record){
   const d = document.createElement("div");
   d.className = "bubble " + cls;
   d.textContent = text;
   $("chat").appendChild(d);
   $("chat").scrollTop = $("chat").scrollHeight;
+  if(record && (cls==="user" || cls==="bot")) recordMessage(cls, text);
   return d;
+}
+function restoreRecords(){
+  loadRecords();
+  if(!records.length){ greet(); return; }
+  $("chat").innerHTML = "";
+  records.forEach(r=>addBubble(r.text, r.role));
+  const ctx = records.slice(-20);
+  while(ctx.length && ctx[0].role !== "user") ctx.shift();
+  ctx.forEach(r=>{
+    history.push({role: r.role==="user" ? "user" : "assistant", content: r.text});
+  });
+  setStatus("已恢复 " + records.length + " 条沟通记录，点麦克风继续说话");
 }
 function greet(){
   $("chat").innerHTML = "";
@@ -279,7 +334,7 @@ async function handleUserText(text){
   if(busy || !text) return;
   if(!needKeys()) return;
   busy = true;
-  addBubble(text,"user");
+  addBubble(text,"user",true);
   if($("forwardMode").checked){
     let copied = true;
     try{ await navigator.clipboard.writeText(text); }catch(e){ copied = false; }
@@ -292,7 +347,7 @@ async function handleUserText(text){
   setStatus("正在思考…","thinking");
   try{
     const reply = await askAgnes(text);
-    addBubble(reply,"bot");
+    addBubble(reply,"bot",true);
     await speak(reply);
     if(alwaysOn && $("continuous").checked && !micFailed){
       busy = false;
@@ -557,9 +612,42 @@ function sendText(){
 $("sendBtn").onclick = sendText;
 $("textInput").addEventListener("keydown", e=>{ if(e.key === "Enter") sendText(); });
 $("clearBtn").onclick = ()=>{
+  if(records.length && !confirm("清空后沟通记录无法恢复，建议先导出。确定清空吗？")) return;
   history.length = 1;
+  records = [];
+  store.remove(RECORD_KEY);
   greet();
-  setStatus("点下方麦克风开始说话");
+  setStatus("记录已清空，点下方麦克风开始说话");
+};
+$("copyAllBtn").onclick = async ()=>{
+  if(!records.length){ setStatus("还没有沟通记录可复制"); return; }
+  const text = formatRecords();
+  let ok = false;
+  try{ await navigator.clipboard.writeText(text); ok = true; }
+  catch(e){
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try{ ok = document.execCommand("copy"); }catch(e2){}
+    ta.remove();
+  }
+  setStatus(ok ? "已复制全部 " + records.length + " 条记录" : "复制失败，请用「导出记录」下载");
+};
+$("exportBtn").onclick = ()=>{
+  if(!records.length){ setStatus("还没有沟通记录可导出"); return; }
+  const blob = new Blob(["\ufeff" + formatRecords()], {type:"text/plain;charset=utf-8"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  const d = new Date(), pad = n => String(n).padStart(2,"0");
+  a.href = url;
+  a.download = "语音对话记录-" + d.getFullYear() + pad(d.getMonth()+1) + pad(d.getDate()) + "-" + pad(d.getHours()) + pad(d.getMinutes()) + ".txt";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url), 1000);
+  setStatus("已导出 " + records.length + " 条记录");
 };
 $("settingsBtn").onclick = ()=>$("settings").classList.toggle("open");
 function saveKeys(showMsg){
@@ -602,7 +690,7 @@ $("testBtn").onclick = async ()=>{
 $("agnesKey").value = store.get("agnesKey");
 $("mimoKey").value = store.get("mimoKey");
 if(store.get("voice")) $("voice").value = store.get("voice");
-greet();
+restoreRecords();
 showDiag();
 if(!keys().agnes || !keys().mimo){
   $("settings").classList.add("open");
