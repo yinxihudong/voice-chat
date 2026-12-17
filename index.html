@@ -119,7 +119,7 @@
   <select id="voice">
     <option value="mimo_default">默认音色</option>
     <option value="冰糖">冰糖</option>
-    <option value="茉莉">茉莉</option>
+    <option value="茉莉">茉莉（推荐，自然亲切）</option>
     <option value="苏打">苏打</option>
     <option value="白桦">白桦</option>
     <option value="Mia">Mia</option>
@@ -159,6 +159,7 @@
   </div>
   <button id="copyTasksBtn">📋 复制任务清单给 Muse</button>
   <div class="taskHint">给专家组下发任务：说「下发任务 优化语音打断」或「创建任务 写开发文档」，自动登记进待下发清单并语音回报，不用再确认；说「取消」撤回最近一个，说「查询状态」查看进度。设置里填了专家组网关地址+Token 时自动送达网关；没填可点「复制任务清单给 Muse」粘贴到主聊天。非白名单任务指令会被拒绝，普通聊天直接对话。</div>
+  <input id="taskSearch" placeholder="搜索历史任务（或说「搜索任务 打断」）" style="width:100%;box-sizing:border-box;margin:0 0 10px;padding:10px 12px;border-radius:10px;border:1px solid #2c3866;background:var(--panel2);color:inherit">
   <ul id="taskList"></ul>
   <div class="logTitle">任务日志</div>
   <ul id="taskLog"></ul>
@@ -186,6 +187,7 @@
     <button id="copyAllBtn">复制全部记录</button>
     <button id="exportBtn">导出记录</button>
     <button id="clearBtn">清空对话</button>
+    <button id="copyDiagBtn">复制诊断信息</button>
   </div>
   <input type="file" id="audioFile" accept="audio/*" capture style="display:none">
 </footer>
@@ -226,6 +228,9 @@ function setStatus(t, mode){
     mode === "speaking" ? "🔊 朗读中" : "待命";
 }
 /* ---------- 沟通记录（持久化到 localStorage） ---------- */
+const perf = {asrMs:0, agnesFirstMs:0, ttsFirstMs:0};
+const diagErrors = [];
+function pushDiagError(where, msg){ diagErrors.push({ts:Date.now(), where:where, msg:String(msg||"").slice(0,200)}); if(diagErrors.length>20) diagErrors.shift(); }
 const RECORD_KEY = "chatRecordsV1";
 const RECORD_LIMIT = 500;
 let records = [];
@@ -366,10 +371,10 @@ function extractSentences(pending, emit, final, firstRef){
     if(s.replace(/[。！？!?\s…]/g,"")){ emit(s); firstRef.done = true; }
   }
   if(!final){
-    const limit = firstRef.done ? 40 : 16;
+    const limit = firstRef.done ? 36 : 10; /* 首句约10字即开口，首音更快 */
     if(pending.length >= limit){
       const idx = Math.max(...["，","、","：","；",";"].map(c=>pending.lastIndexOf(c)));
-      if(idx >= 8){
+      if(idx >= 5){
         const s = pending.slice(0, idx+1).trim();
         pending = pending.slice(idx+1);
         if(s){ emit(s); firstRef.done = true; }
@@ -388,7 +393,7 @@ function chunkText(text){
   let buf = "";
   raw.forEach((s,i)=>{
     if(i === 0){ out.push(s); return; }
-    if((buf + s).length <= 60){ buf += s; }
+    if((buf + s).length <= 48){ buf += s; } /* 长句切分更细，朗读更自然 */
     else { if(buf) out.push(buf); buf = s; }
   });
   if(buf) out.push(buf);
@@ -400,7 +405,7 @@ let agnesStreamOk = store.get("agnesStreamOk") !== "0";
 async function askAgnesStream(userText, onDelta, onSentence, signal){
   const k = keys();
   const messages = history.concat([{role:"user", content:userText}]);
-  const body = {model:"agnes-3.0-flash", messages:messages, max_tokens:512};
+  const body = {model:"agnes-3.0-flash", messages:messages, max_tokens:384};
   const headers = {"Content-Type":"application/json","Authorization":"Bearer " + k.agnes};
   const commit = reply=>{
     history.push({role:"user", content:userText});
@@ -499,6 +504,23 @@ async function askAgnesStream(userText, onDelta, onSentence, signal){
   return commit(full.trim());
 }
 
+/* ---------- 识别文本规范化：同音指令纠错 + 标点/数字规范化 ----------
+   MiMo ASR 接口 user content 只支持 input_audio，无热词参数，故在本地纠错。 */
+function normalizeTranscript(raw){
+  let t = String(raw||"").trim().replace(/\s+/g," ").replace(/[，,]{2,}/g,"，").replace(/([。！？!?])\1+/g,"$1");
+  const fixes = [
+    [/^(吓发|下法|夏发|下放|下达)(任务|任物|认务)/,"下发任务"],
+    [/^(创见|创健|创建)(任务|任物)/,"创建任务"],
+    [/^(查寻|查旬|查询)(状态|状太|壮态)/,"查询状态"],
+    [/^(取销|取消)(任务|任物)/,"取消任务"],
+    [/下发(任物|认务|任务书)/g,"下发任务"],
+    [/专家组/g,"专家组"],[/打段/g,"打断"],[/朗读/g,"朗读"]
+  ];
+  fixes.forEach(([re,to])=>{ t=t.replace(re,to); });
+  const num={"零":0,"一":1,"二":2,"两":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9,"十":10};
+  t=t.replace(/第([零一二两三四五六七八九十])个/g,(m,c)=>"第"+num[c]+"个");
+  return t;
+}
 /* ---------- MiMo 语音识别 ---------- */
 async function transcribe(wavBlob){
   const k = keys();
@@ -527,7 +549,7 @@ async function transcribe(wavBlob){
   }
   const text = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
   if(typeof text !== "string") throw new Error("MiMo 识别返回格式异常，请重试。");
-  return text.trim();
+  return normalizeTranscript(text);
 }
 
 /* ---------- MiMo 语音合成 + 预取流水线 ---------- */
@@ -599,7 +621,7 @@ function createTtsQueue(gen, ctrl){
   let running = 0;
   const waiters = [];
   const acquire = ()=>new Promise(res=>{
-    if(running < 2){ running++; res(); }
+    if(running < 3){ running++; res(); } /* TTS 预取并发 2→3 */
     else waiters.push(res);
   });
   const release = ()=>{
@@ -621,7 +643,9 @@ function createTtsQueue(gen, ctrl){
       chain = chain.then(async ()=>{
         if(gen !== speakGen) return;
         const blob = await task;
-        if(blob && gen === speakGen) await playBlob(blob, gen);
+        if(blob && gen === speakGen){ await playBlob(blob, gen);
+          const pause = /[。！？!?…]$/.test(sentence.trim()) ? 110 : /[，；、：]$/.test(sentence.trim()) ? 55 : 0;
+          if(pause && gen === speakGen) await waitMs(pause); /* 句间自然停顿 */ }
       });
     },
     drain(){ return chain; }
@@ -731,7 +755,8 @@ function renderTasks(){
     list.appendChild(li);
     return;
   }
-  tasks.slice().reverse().forEach(t=>{
+  const _q=(($("taskSearch")||{}).value||"").trim().toLowerCase();
+  tasks.slice().reverse().filter(t=>!_q||(t.content||t.name).toLowerCase().includes(_q)).forEach(t=>{
     const li = document.createElement("li");
     li.className = "taskItem";
     const badge = document.createElement("span");
@@ -744,6 +769,13 @@ function renderTasks(){
     meta.className = "tMeta";
     meta.textContent = "#" + t.id.slice(-6).toUpperCase() + " " + fmtTime(t.updatedAt || t.createdAt).slice(5,16);
     li.appendChild(badge); li.appendChild(name); li.appendChild(meta);
+    const NEXT={queued:["dispatched","标记已下发"],dispatched:["executing","开始执行"],executing:["done","标记完成"]};
+    if(NEXT[t.status]){ const b=document.createElement("button"); b.className="ghost"; b.textContent=NEXT[t.status][1];
+      b.onclick=async()=>{ loadTasks(); const cur=tasks.find(x=>x.id===t.id); if(!cur) return;
+        cur.status=NEXT[t.status][0]; cur.updatedAt=Date.now(); saveTasks();
+        addTaskLog("任务状态流转：「"+cur.name+"」→ "+TASK_STATUS_LABEL[cur.status],"info","TASK_STATUS",cur.name);
+        if(cur.status==="done") await taskReply("任务完成：「"+cur.name+"」。","任务完成，"+cur.name+"。"); };
+      li.appendChild(b); }
     list.appendChild(li);
   });
 }
@@ -789,6 +821,8 @@ function parseTaskCommand(raw){
   if(/^(查询|查看)?(任务)?(状态|进度)$/.test(compact) ||
      /^(查看|列出|查询)?任务(列表)?$/.test(compact)) return {kind:"query"};
   if(/^(任务帮助|指令列表|支持什么指令|有哪些指令|任务指令)$/.test(compact)) return {kind:"help"};
+  const searchM = stripped.match(/^(?:搜索|查找|找)(?:历史)?任务[\s:：,，、]*(.*)$/);
+  if(searchM) return {kind:"search", name:searchM[1].trim()};
   if(/^清空(已完成|完成|已取消)(任务)?$/.test(compact)) return {kind:"clear_done"};
   /* 提问类不算指令，交回普通聊天（如「怎么删除文件？」） */
   if(/[?？]$/.test(String(raw).trim()) ||
@@ -895,7 +929,7 @@ async function handleTaskCommand(text, intent, preBubble){
       const next = tasks.find(t=>t.status==="pending");
       const recent = tasks.slice(-5).reverse()
         .map(t=>"· [" + TASK_STATUS_LABEL[t.status] + "] " + (t.content || t.name)).join("\n");
-      addTaskLog("查询状态：待确认 " + c.pending + "，待下发 " + c.queued + "，已下发 " + c.dispatched + "，已取消 " + c.cancelled, "info", "TASK_QUERY", text);
+      addTaskLog("查询状态：已完成 " + c.done + "，待确认 " + c.pending + "，待下发 " + c.queued + "，已下发 " + c.dispatched + "，已取消 " + c.cancelled, "info", "TASK_QUERY", text);
       await taskReply(
         "任务状态：待确认 " + c.pending + " 个，待下发 " + c.queued + " 个，已下发 " + c.dispatched +
           " 个，已取消 " + c.cancelled + " 个。" +
@@ -942,6 +976,12 @@ async function handleTaskCommand(text, intent, preBubble){
         await taskReply("已取消任务：「" + task.name + "」。",
           "已取消任务，" + task.name + "。");
       }
+    }else if(intent.kind === "search"){
+      const q=(intent.name||"").replace(/\s+/g,"").toLowerCase();
+      const hits=q?tasks.filter(t=>(t.content||t.name).replace(/\s+/g,"").toLowerCase().includes(q)):tasks.slice(-5);
+      addTaskLog("搜索任务「"+(intent.name||"最近")+"」命中 "+hits.length+" 个","info","TASK_SEARCH",text);
+      await taskReply(hits.length?("找到 "+hits.length+" 个任务：\n"+hits.slice(-8).reverse().map(t=>"· ["+TASK_STATUS_LABEL[t.status]+"] "+(t.content||t.name)).join("\n")):("没有找到包含「"+intent.name+"」的任务。"),
+        hits.length?("找到"+hits.length+"个任务。"):("没有找到这个任务。"));
     }else if(intent.kind === "clear_done"){
       const n = clearFinishedTasks();
       addTaskLog("清空已完成/已取消任务 " + n + " 个");
@@ -1093,7 +1133,7 @@ async function handleUserText(text, preBubble){
       return;
     }
     botBubble.remove();
-    addBubble("出错了：" + e.message,"err");
+    addBubble("出错了：" + e.message,"err"); pushDiagError("agnes",e.message);
     setStatus("出了点问题，处理好后再试");
     busy = false;
     if(alwaysOn && !micFailed){ setStatus("出了点问题，连续聆听中…可再说一次", "listening"); if(!vadOn) setTimeout(startRecording, 800); }
@@ -1103,6 +1143,13 @@ async function handleUserText(text, preBubble){
 /* ---------- 录音（PCM → WAV 16kHz 单声道） ---------- */
 let rec = null;
 function encodeWAV(samples, sampleRate){
+  /* 裁掉首尾静音（保留约80ms），减小 ASR 上传体积、加快识别 */
+  let a=0,b=samples.length;
+  while(a<b && Math.abs(samples[a])<0.008) a++;
+  while(b>a && Math.abs(samples[b-1])<0.008) b--;
+  const pad=Math.floor(sampleRate*0.08);
+  a=Math.max(0,a-pad); b=Math.min(samples.length,b+pad);
+  if(b-a>=sampleRate*0.2) samples=samples.slice(a,b);
   const buffer = new ArrayBuffer(44 + samples.length * 2);
   const view = new DataView(buffer);
   const writeStr = (off,s)=>{ for(let i=0;i<s.length;i++) view.setUint8(off+i, s.charCodeAt(i)); };
@@ -1149,12 +1196,12 @@ async function processUtterances(){
     const pre = addBubble("🎙️ 识别中…","user");
     setStatus("正在识别…","thinking");
     try{
-      const text = await transcribe(blob);
+      const _t0=performance.now(); const text = await transcribe(blob); perf.asrMs=Math.round(performance.now()-_t0);
       if(text) await handleUserText(text, pre);
       else { pre.remove(); if(alwaysOn) setStatus("没听清，连续聆听中…继续说","listening"); }
     }catch(e){
       pre.remove();
-      addBubble("识别出错：" + e.message,"err");
+      addBubble("识别出错：" + e.message,"err"); pushDiagError("asr",e.message);
       if(alwaysOn) setStatus("识别失败，连续聆听中…再说一次","listening");
     }
   }
@@ -1606,6 +1653,21 @@ $("qwenKey").value = store.get("qwenKey");
 $("qwenEndpoint").value = store.get("qwenEndpoint");
 $("gatewayUrl").value = store.get("gatewayUrl");
 $("gatewayToken").value = store.get("gatewayToken");
+window.addEventListener("offline",()=>{ setStatus("网络已断开，任务已保存在本机，恢复后自动重试"); pushDiagError("network","offline"); });
+window.addEventListener("online",async()=>{ setStatus("网络已恢复，正在重试待下发任务…","listening");
+  loadTasks(); let sent=0;
+  for(const t of tasks.filter(x=>x.status==="queued")){ try{ const gw=await dispatchToGateway(t); if(gw){ t.status=gw.status==="done"?"done":"dispatched"; t.updatedAt=Date.now(); sent++; } }catch(e){ pushDiagError("gateway-retry",e.message); } }
+  if(sent){ saveTasks(); addTaskLog("断网恢复后自动重试送达 "+sent+" 个任务","info","GATEWAY_RETRY",""); }
+  setStatus(sent?("网络已恢复，已自动送达 "+sent+" 个任务"):"网络已恢复", alwaysOn?"listening":""); });
+$("taskSearch").addEventListener("input",renderTasks);
+$("copyDiagBtn").onclick=async()=>{
+  const info=["语音网站诊断 "+fmtTime(Date.now()),"引擎："+$("engine").value+" 音色："+$("voice").value,
+    "在线："+navigator.onLine+" 安全上下文："+window.isSecureContext,
+    "性能(ms)：ASR "+perf.asrMs,"任务："+JSON.stringify(taskCounts()),
+    "最近错误："+(diagErrors.length?diagErrors.map(e=>fmtTime(e.ts)+" ["+e.where+"] "+e.msg).join(" | "):"无")].join("\n");
+  let ok=false; try{ await navigator.clipboard.writeText(info); ok=true; }catch(e){}
+  setStatus(ok?"诊断信息已复制（不含 Key），可粘贴发给 Muse 排查":"复制诊断失败"); };
+if(!store.get("voice")) $("voice").value="茉莉"; /* 默认推荐音色 */
 restoreRecords();
 showDiag();
 if($("engine").value === "cascade" && (!keys().agnes || !keys().mimo)){
