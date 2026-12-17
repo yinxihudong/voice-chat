@@ -53,7 +53,7 @@
 <header>
   <div>
     <h1>语音对话</h1>
-    <div class="sub">Agnes 对话 · MiMo 识别与朗读</div>
+    <div class="sub">Agnes 对话 · MiMo 识别与朗读 · <span id="recordCount">记录 0 条</span></div>
   </div>
   <button class="ghost" id="settingsBtn">设置</button>
 </header>
@@ -153,6 +153,7 @@ function saveRecords(){
   }
   records = arr;
   try{ store.set(RECORD_KEY, json); }catch(e){}
+  updateRecordCount();
 }
 function loadRecords(){
   try{
@@ -162,7 +163,12 @@ function loadRecords(){
   }catch(e){ records = []; }
   return records;
 }
+function updateRecordCount(){
+  const el = $("recordCount");
+  if(el) el.textContent = "记录 " + records.length + " 条";
+}
 function recordMessage(role, text){
+  loadRecords(); /* 合并其他标签页的最新记录，避免覆盖 */
   records.push({role:role, text:text, ts:Date.now()});
   if(records.length > RECORD_LIMIT) records = records.slice(-RECORD_LIMIT);
   saveRecords();
@@ -190,6 +196,7 @@ function addBubble(text, cls, record){
 }
 function restoreRecords(){
   loadRecords();
+  updateRecordCount();
   if(!records.length){ greet(); return; }
   $("chat").innerHTML = "";
   records.forEach(r=>addBubble(r.text, r.role));
@@ -200,6 +207,20 @@ function restoreRecords(){
   });
   setStatus("已恢复 " + records.length + " 条沟通记录，点麦克风继续说话");
 }
+window.addEventListener("storage", e=>{
+  if(e.key !== RECORD_KEY) return;
+  const before = records.length;
+  loadRecords();
+  updateRecordCount();
+  if(records.length === before) return;
+  $("chat").innerHTML = "";
+  if(!records.length){ greet(); return; }
+  records.forEach(r=>addBubble(r.text, r.role));
+  history.length = 1;
+  const ctx = records.slice(-20);
+  while(ctx.length && ctx[0].role !== "user") ctx.shift();
+  ctx.forEach(r=>history.push({role: r.role==="user" ? "user" : "assistant", content: r.text}));
+});
 function greet(){
   $("chat").innerHTML = "";
   addBubble("你好，我是你的语音助手。点麦克风跟我说话，或者打字也可以。","bot");
@@ -216,9 +237,15 @@ function needKeys(){
   }
   return true;
 }
-async function fetchJSON(url, opts, timeoutMs){
+async function fetchJSON(url, opts, timeoutMs, outerSignal){
   const ctrl = new AbortController();
-  const timer = setTimeout(()=>ctrl.abort(), timeoutMs || 60000);
+  let timedOut = false;
+  const timer = setTimeout(()=>{ timedOut = true; ctrl.abort(); }, timeoutMs || 30000);
+  const onOuter = ()=>ctrl.abort();
+  if(outerSignal){
+    if(outerSignal.aborted) ctrl.abort();
+    else outerSignal.addEventListener("abort", onOuter, {once:true});
+  }
   try{
     const res = await fetch(url, Object.assign({}, opts, {signal: ctrl.signal}));
     const text = await res.text();
@@ -226,30 +253,165 @@ async function fetchJSON(url, opts, timeoutMs){
     try{ data = JSON.parse(text); }catch(e){}
     if(!res.ok){
       const msg = (data && data.error && (data.error.message || data.error.code)) || text.slice(0,200);
-      throw new Error("接口返回 " + res.status + (res.status===401||res.status===403 ? "（Key 可能无效）" : "") + "：" + msg);
+      const err = new Error("接口返回 " + res.status + (res.status===401||res.status===403 ? "（Key 可能无效）" : "") + "：" + msg);
+      err.status = res.status;
+      throw err;
     }
     return data;
   }catch(e){
-    if(e.name === "AbortError") throw new Error("请求超时，请检查网络后重试。");
-    if(e instanceof TypeError) throw new Error("网络请求失败，请求没有到达接口。请确认网络正常，并用 Chrome 直接打开本文件（不要在其他应用的内嵌面板里打开）。");
+    if(e.name === "AbortError"){
+      if(timedOut) throw new Error("请求超时，请检查网络后重试。");
+      const err = new Error("已打断"); err.interrupted = true; throw err;
+    }
+    if(e instanceof TypeError) throw new Error("网络请求失败，请求没有到达接口。请确认网络正常，并用 Chrome 直接打开本网址。");
     throw e;
-  }finally{ clearTimeout(timer); }
+  }finally{
+    clearTimeout(timer);
+    if(outerSignal) outerSignal.removeEventListener("abort", onOuter);
+  }
 }
 
-/* ---------- Agnes 对话 ---------- */
-async function askAgnes(userText){
-  const k = keys();
-  history.push({role:"user", content:userText});
-  const data = await fetchJSON("https://apihub.agnes-ai.com/v1/chat/completions", {
-    method:"POST",
-    headers:{"Content-Type":"application/json","Authorization":"Bearer " + k.agnes},
-    body: JSON.stringify({model:"agnes-3.0-flash", messages:history, max_tokens:512})
+/* ---------- 句子切分（首句短、后续合并，避免碎片） ---------- */
+function extractSentences(pending, emit, final, firstRef){
+  let m;
+  const hard = /^[\s\S]*?[。！？!?\n…]+["”’）)]*/;
+  while((m = pending.match(hard))){
+    const s = m[0].trim();
+    pending = pending.slice(m[0].length);
+    if(s.replace(/[。！？!?\s…]/g,"")){ emit(s); firstRef.done = true; }
+  }
+  if(!final){
+    const limit = firstRef.done ? 40 : 16;
+    if(pending.length >= limit){
+      const idx = Math.max(...["，","、","：","；",";"].map(c=>pending.lastIndexOf(c)));
+      if(idx >= 8){
+        const s = pending.slice(0, idx+1).trim();
+        pending = pending.slice(idx+1);
+        if(s){ emit(s); firstRef.done = true; }
+      }
+    }
+  }
+  if(final && pending.trim()) emit(pending.trim());
+  return final ? "" : pending;
+}
+function chunkText(text){
+  const out = [], firstRef = {done:false};
+  let pending = text;
+  // 先逐句切，再把过短的相邻句合并（首块保持短，尽快开口）
+  const raw = [];
+  pending = extractSentences(pending, s=>raw.push(s), true, firstRef);
+  let buf = "";
+  raw.forEach((s,i)=>{
+    if(i === 0){ out.push(s); return; }
+    if((buf + s).length <= 60){ buf += s; }
+    else { if(buf) out.push(buf); buf = s; }
   });
-  const reply = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
-  if(!reply) throw new Error("Agnes 没有返回内容，请稍后再试。");
-  history.push({role:"assistant", content:reply});
-  if(history.length > 41) history.splice(1, history.length - 41);
-  return reply.trim();
+  if(buf) out.push(buf);
+  return out.length ? out : [text];
+}
+
+/* ---------- Agnes 对话（流式优先，自动回退） ---------- */
+let agnesStreamOk = store.get("agnesStreamOk") !== "0";
+async function askAgnesStream(userText, onDelta, onSentence, signal){
+  const k = keys();
+  const messages = history.concat([{role:"user", content:userText}]);
+  const body = {model:"agnes-3.0-flash", messages:messages, max_tokens:512};
+  const headers = {"Content-Type":"application/json","Authorization":"Bearer " + k.agnes};
+  const commit = reply=>{
+    history.push({role:"user", content:userText});
+    history.push({role:"assistant", content:reply});
+    if(history.length > 41) history.splice(1, history.length - 41);
+    return reply;
+  };
+  const feedWhole = reply=>{
+    onDelta(reply);
+    const firstRef = {done:false};
+    chunkText(reply).forEach(s=>onSentence(s));
+    return commit(reply.trim());
+  };
+  if(!agnesStreamOk){
+    const data = await fetchJSON("https://apihub.agnes-ai.com/v1/chat/completions",
+      {method:"POST", headers:headers, body:JSON.stringify(body)}, 30000, signal);
+    const reply = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+    if(!reply) throw new Error("Agnes 没有返回内容，请稍后再试。");
+    return feedWhole(reply);
+  }
+  let res;
+  try{
+    res = await fetch("https://apihub.agnes-ai.com/v1/chat/completions", {
+      method:"POST",
+      headers:Object.assign({"Accept":"text/event-stream"}, headers),
+      body:JSON.stringify(Object.assign({stream:true}, body)),
+      signal:signal
+    });
+  }catch(e){
+    if(e.name === "AbortError"){ const err = new Error("已打断"); err.interrupted = true; throw err; }
+    throw new Error("网络请求失败，请求没有到达 Agnes 接口。");
+  }
+  if(!res.ok){
+    const text = await res.text().catch(()=>"");
+    if([400,404,422].includes(res.status)){
+      agnesStreamOk = false; store.set("agnesStreamOk","0");
+      const data = await fetchJSON("https://apihub.agnes-ai.com/v1/chat/completions",
+        {method:"POST", headers:headers, body:JSON.stringify(body)}, 30000, signal);
+      const reply = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+      if(!reply) throw new Error("Agnes 没有返回内容，请稍后再试。");
+      return feedWhole(reply);
+    }
+    throw new Error("Agnes 接口返回 " + res.status + "：" + text.slice(0,200));
+  }
+  const ctype = res.headers.get("content-type") || "";
+  if(ctype.includes("application/json") || !res.body || !res.body.getReader){
+    const data = await res.json().catch(()=>null);
+    const reply = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+    if(!reply) throw new Error("Agnes 没有返回内容，请稍后再试。");
+    return feedWhole(reply);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "", full = "", pending = "", done = false;
+  const firstRef = {done:false};
+  let idleTimer = null, idleTimedOut = false;
+  const armIdle = ()=>{
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(()=>{ idleTimedOut = true; reader.cancel().catch(()=>{}); }, 30000);
+  };
+  const handleLine = line=>{
+    const s = line.trim();
+    if(!s.startsWith("data:")) return;
+    const payload = s.slice(5).trim();
+    if(payload === "[DONE]"){ done = true; return; }
+    let obj; try{ obj = JSON.parse(payload); }catch(e){ return; }
+    if(obj.error) throw new Error((obj.error.message || obj.error.code || "Agnes 流式返回错误"));
+    const delta = obj.choices && obj.choices[0] && obj.choices[0].delta && obj.choices[0].delta.content;
+    if(typeof delta === "string" && delta){
+      full += delta; pending += delta;
+      onDelta(full);
+      pending = extractSentences(pending, onSentence, false, firstRef);
+    }
+  };
+  try{
+    armIdle();
+    while(!done){
+      const r = await reader.read();
+      if(r.done) break;
+      armIdle();
+      buffer += decoder.decode(r.value, {stream:true});
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop();
+      for(const line of lines){ handleLine(line); if(done) break; }
+    }
+    buffer += decoder.decode();
+    if(buffer.trim()) handleLine(buffer);
+  }catch(e){
+    if(signal && signal.aborted){ const err = new Error("已打断"); err.interrupted = true; throw err; }
+    if(!full) throw e;
+    /* 已输出部分内容：保留已生成部分，不重发 */
+  }finally{ clearTimeout(idleTimer); }
+  if(idleTimedOut && !full) throw new Error("Agnes 响应超时，请重试。");
+  extractSentences(pending, onSentence, true, firstRef);
+  if(!full.trim()) throw new Error("Agnes 没有返回内容，请稍后再试。");
+  return commit(full.trim());
 }
 
 /* ---------- MiMo 语音识别 ---------- */
@@ -261,7 +423,7 @@ async function transcribe(wavBlob){
     r.onerror = ()=>reject(new Error("录音读取失败。"));
     r.readAsDataURL(wavBlob);
   });
-  const data = await fetchJSON("https://api.xiaomimimo.com/v1/chat/completions", {
+  const payload = {
     method:"POST",
     headers:{"Content-Type":"application/json","api-key":k.mimo},
     body: JSON.stringify({
@@ -269,14 +431,22 @@ async function transcribe(wavBlob){
       messages:[{role:"user",content:[{type:"input_audio",input_audio:{data:dataUrl,format:"wav"}}]}],
       asr_options:{language:"zh"}
     })
-  });
+  };
+  let data;
+  try{
+    data = await fetchJSON("https://api.xiaomimimo.com/v1/chat/completions", payload, 25000);
+  }catch(e){
+    if(e.status && e.status < 500) throw e;
+    setStatus("识别较慢，正在重试…","thinking");
+    data = await fetchJSON("https://api.xiaomimimo.com/v1/chat/completions", payload, 25000);
+  }
   const text = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
   if(typeof text !== "string") throw new Error("MiMo 识别返回格式异常，请重试。");
   return text.trim();
 }
 
-/* ---------- MiMo 语音合成 ---------- */
-async function synthOne(sentence){
+/* ---------- MiMo 语音合成 + 预取流水线 ---------- */
+async function synthOne(sentence, signal){
   const k = keys();
   const data = await fetchJSON("https://api.xiaomimimo.com/v1/chat/completions", {
     method:"POST",
@@ -289,7 +459,7 @@ async function synthOne(sentence){
       ],
       audio:{format:"mp3", voice:$("voice").value}
     })
-  });
+  }, 20000, signal);
   const b64 = data && data.choices && data.choices[0] && data.choices[0].message &&
               data.choices[0].message.audio && data.choices[0].message.audio.data;
   if(!b64) throw new Error("MiMo 没有返回音频。");
@@ -297,77 +467,128 @@ async function synthOne(sentence){
   for(let i=0;i<bin.length;i++) bytes[i] = bin.charCodeAt(i);
   return new Blob([bytes], {type:"audio/mpeg"});
 }
-let currentAudio = null;
-async function speak(text){
-  stopFlag = false; speaking = true;
-  setStatus("正在朗读…（点「停止朗读」可打断）","speaking");
-  const sentences = text.match(/[^。！？!?；;\n]+[。！？!?；;]?/g) || [text];
-  try{
-    for(const s of sentences){
-      if(stopFlag) break;
-      const blob = await synthOne(s.trim());
-      if(stopFlag) break;
-      const url = URL.createObjectURL(blob);
-      await new Promise(resolve=>{
-        currentAudio = new Audio(url);
-        currentAudio.onended = resolve;
-        currentAudio.onerror = resolve;
-        currentAudio.play().catch(resolve);
+let currentAudio = null, speakGen = 0, turnCtrl = null, playResolve = null;
+function playBlob(blob, gen){
+  return new Promise(resolve=>{
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    audio.preload = "auto";
+    currentAudio = audio;
+    playResolve = ()=>{ URL.revokeObjectURL(url); resolve(); };
+    audio.onended = ()=>{ if(playResolve){ const r = playResolve; playResolve = null; r(); } };
+    audio.onerror = audio.onended;
+    setStatus("正在朗读…（开口或点「停止朗读」可打断）","speaking");
+    audio.play().catch(()=>{ if(playResolve){ const r = playResolve; playResolve = null; r(); } });
+  });
+}
+/* 句子一到就预取合成（并发上限2），播放严格保序，句间无空白 */
+function createTtsQueue(gen, ctrl){
+  let chain = Promise.resolve();
+  let running = 0;
+  const waiters = [];
+  const acquire = ()=>new Promise(res=>{
+    if(running < 2){ running++; res(); }
+    else waiters.push(res);
+  });
+  const release = ()=>{
+    const w = waiters.shift();
+    if(w) w(); else running--;
+  };
+  return {
+    push(sentence){
+      const task = (async ()=>{
+        await acquire();
+        try{
+          try{ return await synthOne(sentence, ctrl.signal); }
+          catch(e){
+            if(e.interrupted || gen !== speakGen) return null;
+            return await synthOne(sentence, ctrl.signal).catch(()=>null);
+          }
+        }finally{ release(); }
+      })();
+      chain = chain.then(async ()=>{
+        if(gen !== speakGen) return;
+        const blob = await task;
+        if(blob && gen === speakGen) await playBlob(blob, gen);
       });
-      URL.revokeObjectURL(url);
-    }
-  }finally{
-    speaking = false; currentAudio = null;
-  }
+    },
+    drain(){ return chain; }
+  };
+}
+async function speak(text){
+  const gen = ++speakGen;
+  turnCtrl = new AbortController();
+  speaking = true; stopFlag = false;
+  const queue = createTtsQueue(gen, turnCtrl);
+  chunkText(text).forEach(s=>queue.push(s));
+  try{ await queue.drain(); }
+  finally{ if(gen === speakGen){ speaking = false; currentAudio = null; } }
 }
 function stopSpeaking(){
+  speakGen++;
   stopFlag = true;
-  if(currentAudio){ currentAudio.pause(); currentAudio.dispatchEvent(new Event("ended")); }
+  if(turnCtrl){ turnCtrl.abort(); turnCtrl = null; }
+  if(currentAudio){ try{ currentAudio.pause(); }catch(e){} currentAudio = null; }
+  if(playResolve){ const r = playResolve; playResolve = null; r(); }
+  speaking = false;
 }
 $("stopSpeakBtn").onclick = ()=>{
   stopSpeaking();
-  setStatus(alwaysOn ? "已停止朗读，继续聆听中…" : "已停止朗读");
+  busy = false;
+  setStatus(alwaysOn ? "已停止，继续聆听中…" : "已停止");
 };
 
 /* ---------- 对话主流程 ---------- */
-async function handleUserText(text){
+async function handleUserText(text, preBubble){
   if(busy || !text) return;
   if(!needKeys()) return;
   busy = true;
-  addBubble(text,"user",true);
+  if(preBubble){ preBubble.textContent = text; recordMessage("user", text); }
+  else addBubble(text,"user",true);
   if($("forwardMode").checked){
+    setStatus("正在复制…","thinking");
     let copied = true;
     try{ await navigator.clipboard.writeText(text); }catch(e){ copied = false; }
     addBubble(copied ? "已自动复制。切到 Muse 标签页，按 Ctrl+V 再回车，就发给我了。" : "自动复制失败，请长按上面这句话手动复制，再去 Muse 粘贴。","bot");
     setStatus("已复制，继续聆听中…");
     busy = false;
-    
     return;
   }
   setStatus("正在思考…","thinking");
+  const botBubble = addBubble("思考中…","bot");
+  const gen = ++speakGen;
+  turnCtrl = new AbortController();
+  speaking = true; stopFlag = false;
+  const queue = createTtsQueue(gen, turnCtrl);
   try{
-    const reply = await askAgnes(text);
-    addBubble(reply,"bot",true);
-    await speak(reply);
+    const reply = await askAgnesStream(text,
+      full=>{ botBubble.textContent = full; $("chat").scrollTop = $("chat").scrollHeight; },
+      sentence=>queue.push(sentence),
+      turnCtrl.signal);
+    botBubble.textContent = reply;
+    recordMessage("bot", reply);
+    await queue.drain();
+    if(gen === speakGen){ speaking = false; currentAudio = null; }
+    busy = false;
     if(alwaysOn && $("continuous").checked && !micFailed){
-      busy = false;
-      setTimeout(startRecording, 350);
+      setTimeout(startRecording, 300);
       return;
     }
     setStatus("点麦克风继续说话");
-    if($("continuous").checked && !stopFlag && !micFailed){
+    if($("continuous").checked && !micFailed) startRecording();
+  }catch(e){
+    if(e.interrupted || gen !== speakGen){
+      botBubble.remove();
       busy = false;
-      startRecording();
+      setStatus(alwaysOn ? "已打断，继续聆听中…" : "已打断");
       return;
     }
-  }catch(e){
+    botBubble.remove();
     addBubble("出错了：" + e.message,"err");
     setStatus("出了点问题，处理好后再试");
     busy = false;
     if(alwaysOn && $("continuous").checked && !micFailed) setTimeout(startRecording, 1500);
-    return;
   }
-  busy = false;
 }
 
 /* ---------- 录音（PCM → WAV 16kHz 单声道） ---------- */
@@ -432,14 +653,16 @@ async function startRecording(){
         onSpeechEnd: async (audio)=>{
           if(busy) return;
           busy = true;
+          const pre = addBubble("🎙️ 识别中…","user");
           setStatus("正在识别…","thinking");
           try{
             const text = await transcribe(encodeWAV(audio, 16000));
             busy = false;
-            if(text){ await handleUserText(text); }
-            else setStatus("没听清，继续说就行","listening");
+            if(text){ await handleUserText(text, pre); }
+            else { pre.remove(); setStatus("没听清，继续说就行","listening"); }
           }catch(e){
             busy = false;
+            pre.remove();
             addBubble("识别出错：" + e.message,"err");
             setStatus("识别失败，继续说可重试","listening");
           }
@@ -522,14 +745,17 @@ async function startEnergyRecording(){
         const samples = downsample(chunks, ctx.sampleRate, 16000);
         chunks.length = 0; heard = false; silentSince = null; startedAt = now;
         if(busy || samples.length < 16000*0.3) return;
-        busy = true; setStatus("正在识别…","thinking");
+        busy = true;
+        const pre = addBubble("🎙️ 识别中…","user");
+        setStatus("正在识别…","thinking");
         try{
           const text = await transcribe(encodeWAV(samples, 16000));
           busy = false;
-          if(text) await handleUserText(text);
-          else setStatus("没听清，继续说就行","listening");
+          if(text) await handleUserText(text, pre);
+          else { pre.remove(); setStatus("没听清，继续说就行","listening"); }
         }catch(err){
           busy = false;
+          pre.remove();
           addBubble("识别出错：" + err.message,"err");
           setStatus("识别失败，继续说可重试","listening");
         }
@@ -616,10 +842,12 @@ $("clearBtn").onclick = ()=>{
   history.length = 1;
   records = [];
   store.remove(RECORD_KEY);
+  updateRecordCount();
   greet();
   setStatus("记录已清空，点下方麦克风开始说话");
 };
 $("copyAllBtn").onclick = async ()=>{
+  loadRecords(); updateRecordCount();
   if(!records.length){ setStatus("还没有沟通记录可复制"); return; }
   const text = formatRecords();
   let ok = false;
@@ -636,6 +864,7 @@ $("copyAllBtn").onclick = async ()=>{
   setStatus(ok ? "已复制全部 " + records.length + " 条记录" : "复制失败，请用「导出记录」下载");
 };
 $("exportBtn").onclick = ()=>{
+  loadRecords(); updateRecordCount();
   if(!records.length){ setStatus("还没有沟通记录可导出"); return; }
   const blob = new Blob(["\ufeff" + formatRecords()], {type:"text/plain;charset=utf-8"});
   const url = URL.createObjectURL(blob);
