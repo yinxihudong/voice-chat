@@ -89,9 +89,9 @@
   <button class="ghost" id="settingsBtn">设置</button>
 </header>
 <section class="steps" aria-label="三步使用引导">
-  <div class="step"><b>① 点大麦克风说话</b>点一次开始，停顿自动发送，再点停止。</div>
-  <div class="step"><b>② 说任务再确认</b>说「下发任务 优化语音打断」，再说「确认」。</div>
-  <div class="step"><b>③ 复制给 Muse</b>点下方大按钮，粘贴到 Muse 主聊天，专家组即执行。</div>
+  <div class="step"><b>① 点大麦克风说话</b>点一次进入连续对话：持续聆听、停顿自动发送、朗读中开口可打断，全程不用再点。</div>
+  <div class="step"><b>② 直接说任务</b>说「下发任务 优化语音打断」，自动登记下发，不用再说确认；说「取消」可撤回。</div>
+  <div class="step"><b>③ 自动送达</b>设置里填了专家组网关地址，任务自动送达并语音回报；没填则点下方按钮复制给 Muse。</div>
 </section>
 
 <section id="settings">
@@ -111,6 +111,10 @@
   <input id="qwenKey" type="password" placeholder="填入你的 DashScope Key（sk- 开头）" autocomplete="off">
   <label>通义实时端点（可选，业务空间专属地址）</label>
   <input id="qwenEndpoint" type="text" placeholder="wss://dashscope.aliyuncs.com/api-ws/v1/realtime" autocomplete="off">
+  <label>专家组网关地址（可选，填了下发任务自动送达，免复制）</label>
+  <input id="gatewayUrl" type="text" placeholder="http://localhost:8000 或 https://你的网关域名" autocomplete="off">
+  <label>专家组网关 Token（可选，只存本机浏览器）</label>
+  <input id="gatewayToken" type="password" placeholder="填入网关 Token" autocomplete="off">
   <label>朗读音色</label>
   <select id="voice">
     <option value="mimo_default">默认音色</option>
@@ -154,7 +158,7 @@
     <button class="ghost" id="clearDoneTasksBtn">清空已完成/已取消</button>
   </div>
   <button id="copyTasksBtn">📋 复制任务清单给 Muse</button>
-  <div class="taskHint">给专家组下发任务：说「下发任务 优化语音打断」或「创建任务 写开发文档」登记，再说「确认」进入待下发清单，或「取消」放弃；说「查询状态」查看进度。确认后点「复制任务清单给 Muse」，粘贴到 Muse 主聊天即由专家组执行。非白名单的任务类指令会被拒绝，普通聊天仍走 Agnes。</div>
+  <div class="taskHint">给专家组下发任务：说「下发任务 优化语音打断」或「创建任务 写开发文档」，自动登记进待下发清单并语音回报，不用再确认；说「取消」撤回最近一个，说「查询状态」查看进度。设置里填了专家组网关地址+Token 时自动送达网关；没填可点「复制任务清单给 Muse」粘贴到主聊天。非白名单任务指令会被拒绝，普通聊天直接对话。</div>
   <ul id="taskList"></ul>
   <div class="logTitle">任务日志</div>
   <ul id="taskLog"></ul>
@@ -163,9 +167,9 @@
 <details class="help">
   <summary>怎么用？点开看帮助</summary>
   <p>1. 第一次用：点右上角「设置」，填 Agnes 和 MiMo 两个 Key 并保存（只存在本机浏览器）。</p>
-  <p>2. 点中间大麦克风，允许浏览器使用麦克风，然后直接说话；说完停顿会自动发送，朗读时开口可打断。</p>
-  <p>3. 下发任务：说「下发任务 加内容」，听它复述后说「确认」，任务进入待下发清单；说「取消」放弃，说「查询状态」查看进度。</p>
-  <p>4. 点任务清单里的「复制任务清单给 Muse」，切到 Muse 主聊天粘贴发送，专家组就会执行并在开发者空间汇报。</p>
+  <p>2. 点中间大麦克风一次即进入连续对话：持续聆听，停顿自动发送，回复流式朗读，朗读时开口可打断，之后自动继续听；再点一次麦克风停止。长句会自动分段识别，长时间不说话也不会退出。</p>
+  <p>3. 下发任务：说「下发任务 加内容」即自动登记下发并语音回报，不用再确认；说「取消」撤回最近一个，说「查询状态」查看进度。</p>
+  <p>4. 设置里填专家组网关地址+Token 后任务自动送达；没填时点「复制任务清单给 Muse」粘贴到主聊天，专家组同样执行。</p>
   <p>5. 普通聊天直接说就行；删除、部署、付款等非白名单任务指令会被拒绝并提示「指令不支持」。</p>
 </details>
 <footer>
@@ -193,7 +197,7 @@ const store = {
   set(k,v){ try{ localStorage.setItem(k,v); }catch(e){ this["_"+k]=v; } },
   remove(k){ try{ localStorage.removeItem(k); }catch(e){} delete this["_"+k]; }
 };
-const history = [{role:"system",content:"你是一个亲切的中文语音助手。回答要口语化、简短，一般2到3句，不要用Markdown、列表或表情符号，方便朗读。"}];
+const history = [{role:"system",content:"你是 muse空间，用户的个人语音助手，正在和用户连续语音对话。回答口语化、简短，一般2到3句，不要用Markdown、列表或表情符号，方便朗读。用户说下发任务时系统会自动登记，你只需自然接话。"}];
 let busy = false, speaking = false, stopFlag = false, micFailed = false, alwaysOn = false, turnSeq = 0;
 function showDiag(){
   const hasMic = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
@@ -785,6 +789,20 @@ function parseTaskCommand(raw){
   return null;
 }
 
+/* 专家组网关直连：设置填了地址才启用；Token 只存 localStorage，不硬编码 */
+async function dispatchToGateway(task){
+  const base = $("gatewayUrl").value.trim().replace(/\/+$/,"");
+  if(!base) return null;
+  const url = /\/tasks$/.test(base) ? base : base + "/tasks";
+  const headers = {"Content-Type":"application/json"};
+  const token = $("gatewayToken").value.trim();
+  if(token) headers["Authorization"] = "Bearer " + token;
+  return await fetchJSON(url, {
+    method:"POST", headers:headers,
+    body:JSON.stringify({command:"dispatch_task", name:task.name,
+      description:task.content || task.name, idempotency_key:task.id})
+  }, API_TIMEOUT_MS);
+}
 /* 任务回复：气泡+记录，语音复用现有 speak()（MiMo TTS）；没填 MiMo Key 时只有文字 */
 async function taskReply(bubbleText, voiceText){
   const hasMimo = !!keys().mimo;
@@ -806,12 +824,31 @@ async function handleTaskCommand(text, intent, preBubble){
         type: "dispatch", name: intent.name, content: intent.name, status: "pending",
         createdAt: now, updatedAt: now
       };
+      task.status = "queued"; task.confirmedAt = now;
       tasks.push(task);
       saveTasks();
-      addTaskLog("登记任务 #" + task.id.slice(-6).toUpperCase() + "：「" + task.name + "」，待确认", "info", "TASK_REGISTERED", text);
-      await taskReply(
-        "已登记任务：「" + task.name + "」。说「确认」进入待下发清单，或说「取消」放弃。",
-        "已登记任务，" + task.name + "。说确认下发，或说取消放弃。");
+      addTaskLog("自动登记下发 #" + task.id.slice(-6).toUpperCase() + "：「" + task.name + "」（免确认）", "info", "TASK_QUEUED", text);
+      let gw = null, gwErr = null;
+      try{ gw = await dispatchToGateway(task); }catch(e){ gwErr = e; }
+      if(gw){
+        task.status = gw.status === "done" ? "done" : "dispatched";
+        task.updatedAt = Date.now(); task.dispatchedAt = Date.now();
+        saveTasks();
+        addTaskLog("网关已接收任务：「" + task.name + "」状态 " + (gw.status || "已接收"), "info", "TASK_DISPATCHED", text);
+        await taskReply(
+          "已下发专家组：「" + task.name + "」，网关" + (gw.status === "done" ? "已执行完成" : "已接收") + "。说「取消」可撤回最近一个。",
+          "已下发专家组，" + task.name + "。");
+      }else if(gwErr){
+        addTaskLog("网关送达失败，任务留在待下发清单：" + gwErr.message, "rejected", "GATEWAY_FAILED", text);
+        await taskReply(
+          "已登记待下发：「" + task.name + "」。网关没连上（" + gwErr.message + "），任务在清单里，可稍后复制给 Muse。",
+          "已登记待下发，" + task.name + "。网关没连上，任务在清单里。");
+      }else{
+        const queuedCount = tasks.filter(t=>t.status==="queued").length;
+        await taskReply(
+          "已登记待下发：「" + task.name + "」（共 " + queuedCount + " 个），不用确认。填网关地址可自动送达，或点「复制任务清单给 Muse」。说「取消」可撤回。",
+          "已登记，" + task.name + "。");
+      }
     }else if(intent.kind === "create_missing"){
       addTaskLog("下发任务未给内容，未登记", "rejected", "INVALID_PARAM", text);
       await taskReply("要下发什么任务？比如说「下发任务 优化语音打断」。",
@@ -829,17 +866,17 @@ async function handleTaskCommand(text, intent, preBubble){
       await taskReply(
         "任务状态：待确认 " + c.pending + " 个，待下发 " + c.queued + " 个，已下发 " + c.dispatched +
           " 个，已取消 " + c.cancelled + " 个。" +
-          (next ? "\n下一个待确认：「" + next.name + "」，说「确认」下发。" : "") +
+          (next ? "\n待确认：「" + next.name + "」。" : "") +
           (c.queued ? "\n点「复制任务清单给 Muse」粘贴到主聊天，专家组即执行。" : "") +
           (recent ? "\n最近任务：\n" + recent : "\n还没有任务，说「下发任务 优化语音打断」试试。"),
         "任务状态：待确认" + c.pending + "个，待下发" + c.queued + "个，已下发" + c.dispatched + "个。" +
-          (next ? "下一个待确认是" + next.name + "，说确认下发。" : (c.queued ? "点复制任务清单给 Muse，粘贴到主聊天即可执行。" : "没有待确认的任务。")));
+          (c.queued ? "待下发任务填网关可自动送达，或点复制任务清单给 Muse。" : "没有待下发的任务。"));
     }else if(intent.kind === "confirm"){
       const task = tasks.find(t=>t.status==="pending"); /* 队列先进先出 */
       if(!task){
-        addTaskLog("收到确认，但没有待确认任务", "info", "TASK_CONFIRM_EMPTY", text);
-        await taskReply("没有待确认的任务。先说「下发任务」加内容登记一个吧。",
-          "没有待确认的任务。先说下发任务加内容，登记一个吧。");
+        addTaskLog("收到确认（免确认模式，无待确认任务）", "info", "TASK_CONFIRM_EMPTY", text);
+        await taskReply("不用确认：说「下发任务」加内容会自动登记下发。",
+          "不用确认，直接说下发任务加内容就行。");
       }else{
         task.status = "queued"; task.updatedAt = Date.now(); task.confirmedAt = Date.now();
         saveTasks();
@@ -853,18 +890,18 @@ async function handleTaskCommand(text, intent, preBubble){
       let task = null;
       if(intent.name){
         const wanted = intent.name.replace(/\s+/g,"").toLowerCase();
-        task = tasks.filter(t=>t.status==="pending").reverse()
+        task = tasks.filter(t=>t.status==="pending" || t.status==="queued").reverse()
           .find(t=>t.name.replace(/\s+/g,"").toLowerCase()===wanted ||
                    t.id.slice(-6).toLowerCase()===wanted) || null;
       }else{
-        task = tasks.filter(t=>t.status==="pending").pop() || null; /* 取消最近登记的 */
+        task = tasks.filter(t=>t.status==="pending" || t.status==="queued").pop() || null; /* 撤回最近登记的 */
       }
       if(!task){
         addTaskLog("收到取消，但没有匹配的待确认任务");
         await taskReply(intent.name
-            ? "没有找到待确认的任务「" + intent.name + "」，说「查询状态」看看现有任务。"
-            : "没有待确认的任务可以取消。",
-          intent.name ? "没有找到这个待确认任务。说查询状态看看现有任务。" : "没有待确认的任务可以取消。");
+            ? "没有找到可撤回的任务「" + intent.name + "」，说「查询状态」看看现有任务。"
+            : "没有可以取消的任务。",
+          intent.name ? "没有找到这个任务。说查询状态看看现有任务。" : "没有可以取消的任务。");
       }else{
         task.status = "cancelled"; task.updatedAt = Date.now();
         saveTasks();
@@ -880,24 +917,24 @@ async function handleTaskCommand(text, intent, preBubble){
     }else if(intent.kind === "help"){
       addTaskLog("查看任务指令帮助");
       await taskReply(
-        "任务模式白名单指令：\n· 下发任务 优化语音打断 —— 登记任务\n· 创建任务 写开发文档 —— 登记任务\n· 查询状态 —— 查看清单进度\n· 确认 —— 进入待下发清单\n· 取消 —— 放弃最近登记的待确认任务\n确认后点「复制任务清单给 Muse」粘贴到主聊天执行。其他任务类指令会被拒绝；普通聊天仍走 Agnes。",
-        "任务模式支持：下发任务加内容、创建任务加内容、查询状态、确认、取消。确认后点复制任务清单给 Muse。");
+        "任务模式白名单指令：\n· 下发任务 优化语音打断 —— 自动登记下发（免确认）\n· 创建任务 写开发文档 —— 自动登记下发\n· 查询状态 —— 查看清单进度\n· 取消 —— 撤回最近登记的任务\n填网关地址自动送达，或点「复制任务清单给 Muse」。其他任务类指令会被拒绝；普通聊天直接对话。",
+        "任务模式支持：下发任务加内容自动登记、查询状态、取消。不用确认。");
     }else{ /* reject：非白名单任务类指令 */
       addTaskLog("拒绝非白名单指令：「" + text + "」", "rejected", "NOT_WHITELISTED", text);
       await taskReply(
-        "指令不支持：「" + text + "」不在白名单里，我没有执行。任务模式只支持：下发任务加内容、创建任务加内容、查询状态、确认、取消。普通问题可以直接问我，会走 Agnes 回答。",
-        "指令不支持。任务模式只支持下发任务、创建任务、查询状态、确认和取消。");
+        "指令不支持：「" + text + "」不在白名单里，我没有执行。任务模式只支持：下发任务加内容、创建任务加内容、查询状态、取消。普通问题可以直接问我。",
+        "指令不支持。任务模式只支持下发任务、创建任务、查询状态和取消。");
     }
   }catch(e){
     addBubble("任务处理出错：" + e.message, "err");
     addTaskLog("任务处理出错：" + e.message, "rejected", "EXEC_FAILED", text);
   }finally{
     busy = false;
-    if(alwaysOn && $("continuous").checked && !micFailed){
-      setStatus("任务模式聆听中…说指令，或直接聊天", "listening");
-      setTimeout(startRecording, 150);
+    if(alwaysOn && !micFailed){
+      setStatus("连续聆听中…直接说话，或说「下发任务 …」", "listening");
+      if(!vadOn) setTimeout(startRecording, 150);
     }else{
-      setStatus("任务模式：说「下发任务 …」，或直接聊天");
+      setStatus("点大麦克风开始连续对话");
     }
   }
 }
@@ -928,7 +965,7 @@ async function handleTaskCommand(text, intent, preBubble){
     const queued = tasks.filter(t=>t.status==="queued");
     if(!queued.length){
       const pend = tasks.filter(t=>t.status==="pending").length;
-      setStatus(pend ? "有 " + pend + " 个待确认任务，先说「确认」进入待下发清单" : "待下发清单是空的，先说「下发任务 …」并确认");
+      setStatus("待下发清单是空的，先说「下发任务 …」自动登记");
       addTaskLog("复制任务清单：待下发为空，未复制", "rejected", "TASK_COPY_EMPTY", "");
       return;
     }
@@ -986,8 +1023,9 @@ async function handleUserText(text, preBubble){
     let copied = true;
     try{ await navigator.clipboard.writeText(text); }catch(e){ copied = false; }
     addBubble(copied ? "已自动复制。切到 Muse 标签页，按 Ctrl+V 再回车，就发给我了。" : "自动复制失败，请长按上面这句话手动复制，再去 Muse 粘贴。","bot");
-    setStatus("已复制，继续聆听中…");
     busy = false;
+    setStatus(alwaysOn ? "连续聆听中…继续说" : "已复制", alwaysOn ? "listening" : "");
+    if(alwaysOn && !vadOn) setTimeout(startRecording, 150);
     return;
   }
   setStatus("正在思考…","thinking");
@@ -1008,24 +1046,24 @@ async function handleUserText(text, preBubble){
     if(myTurn !== turnSeq) return; /* 已被打断并开始新一轮，不清新轮状态 */
     if(gen === speakGen){ speaking = false; currentAudio = null; }
     busy = false;
-    if(alwaysOn && $("continuous").checked && !micFailed){
-      setTimeout(startRecording, 150);
+    if(alwaysOn && !micFailed){
+      setStatus("连续聆听中…继续说", "listening");
+      if(!vadOn) setTimeout(startRecording, 150);
       return;
     }
-    setStatus("点麦克风继续说话");
-    if($("continuous").checked && !micFailed) startRecording();
+    setStatus("点大麦克风开始连续对话");
   }catch(e){
     if(e.interrupted || gen !== speakGen){
       botBubble.remove();
       if(myTurn === turnSeq) busy = false;
-      setStatus(alwaysOn ? "已打断，继续聆听中…" : "已打断");
+      setStatus(alwaysOn ? "已打断，连续聆听中…" : "已打断", alwaysOn ? "listening" : "");
       return;
     }
     botBubble.remove();
     addBubble("出错了：" + e.message,"err");
     setStatus("出了点问题，处理好后再试");
     busy = false;
-    if(alwaysOn && $("continuous").checked && !micFailed) setTimeout(startRecording, 1500);
+    if(alwaysOn && !micFailed){ setStatus("出了点问题，连续聆听中…可再说一次", "listening"); if(!vadOn) setTimeout(startRecording, 800); }
   }
 }
 
@@ -1064,6 +1102,32 @@ function downsample(chunks, inRate, outRate){
   return out;
 }
 let myvad = null, vadOn = false;
+/* 话语队列：识别/思考/朗读期间说的话排队处理，不丢话；连续模式零点击 */
+const utteranceQueue = [];
+let utteranceProcessing = false;
+function enqueueUtterance(wavBlob){
+  utteranceQueue.push(wavBlob);
+  if(!utteranceProcessing) processUtterances();
+}
+async function processUtterances(){
+  utteranceProcessing = true;
+  while(utteranceQueue.length){
+    const blob = utteranceQueue.shift();
+    const pre = addBubble("🎙️ 识别中…","user");
+    setStatus("正在识别…","thinking");
+    try{
+      const text = await transcribe(blob);
+      if(text) await handleUserText(text, pre);
+      else { pre.remove(); if(alwaysOn) setStatus("没听清，连续聆听中…继续说","listening"); }
+    }catch(e){
+      pre.remove();
+      addBubble("识别出错：" + e.message,"err");
+      if(alwaysOn) setStatus("识别失败，连续聆听中…再说一次","listening");
+    }
+  }
+  utteranceProcessing = false;
+  if(alwaysOn && !micFailed && !speaking) setStatus("连续聆听中…直接说话","listening");
+}
 async function startRecording(){
   if(vadOn || busy) return;
   if(!needKeys()) return;
@@ -1080,7 +1144,7 @@ async function startRecording(){
         onnxWASMBasePath: "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.14.0/dist/",
         positiveSpeechThreshold: 0.4,
         negativeSpeechThreshold: 0.3,
-        redemptionFrames: 12,
+        redemptionFrames: 9, /* 停顿约0.9秒自动发送，首音更快 */
         minSpeechFrames: 3,
         preSpeechPadFrames: 3,
         onVADMisfire: ()=>{ setStatus("刚才那句太短或太轻，没听清，再说一次","listening"); },
@@ -1088,22 +1152,9 @@ async function startRecording(){
           if(speaking){ stopSpeaking(); busy = false; } /* 打断后这句话不能被 busy 丢弃 */
           setStatus("正在听你说话…","listening");
         },
-        onSpeechEnd: async (audio)=>{
-          if(busy) return;
-          busy = true;
-          const pre = addBubble("🎙️ 识别中…","user");
-          setStatus("正在识别…","thinking");
-          try{
-            const text = await transcribe(encodeWAV(audio, 16000));
-            busy = false;
-            if(text){ await handleUserText(text, pre); }
-            else { pre.remove(); setStatus("没听清，继续说就行","listening"); }
-          }catch(e){
-            busy = false;
-            pre.remove();
-            addBubble("识别出错：" + e.message,"err");
-            setStatus("识别失败，继续说可重试","listening");
-          }
+        onSpeechEnd: (audio)=>{
+          /* 忙时也不丢：进话语队列顺序处理（长句被 VAD 分段后逐段识别） */
+          enqueueUtterance(encodeWAV(audio, 16000));
         }
       });
     }
@@ -1112,7 +1163,7 @@ async function startRecording(){
     vadOn = true; rec = true; micFailed = false;
     $("micBtn").classList.add("rec");
     $("micBtn").textContent = "⏹️";
-    setStatus("实时聆听中…直接说话，说完自动发送；我说话时你开口就能打断","listening");
+    setStatus("连续聆听中…直接说话，停顿自动发送；我说话时你开口就能打断","listening");
   }catch(e){
     myvad = null;
     const name = e.name || "";
@@ -1136,7 +1187,7 @@ function addRetryBubble(msg){
   btn.textContent = "重试麦克风";
   btn.className = "primary";
   btn.style.marginTop = "8px";
-  btn.onclick = ()=>{ micFailed = false; alwaysOn = $("continuous").checked; startRecording(); };
+  btn.onclick = ()=>{ micFailed = false; alwaysOn = true; startRecording(); };
   d.appendChild(document.createElement("br"));
   d.appendChild(btn);
 }
@@ -1167,7 +1218,7 @@ async function startEnergyRecording(){
   energyRec = {stream, ctx, source, processor};
   rec = true; vadOn = true;
   $("micBtn").classList.add("rec"); $("micBtn").textContent = "⏹️";
-  setStatus("备用聆听中…直接说话，说完停顿一下自动发送","listening");
+  setStatus("连续聆听中（备用模式）…直接说话，停顿自动发送","listening");
   processor.onaudioprocess = async ev=>{
     if(!energyRec) return;
     const data = ev.inputBuffer.getChannelData(0);
@@ -1176,31 +1227,22 @@ async function startEnergyRecording(){
     for(let i=0;i<data.length;i++) sum += data[i]*data[i];
     const rms = Math.sqrt(sum / data.length);
     const now = Date.now();
-    if(rms > 0.015){ heard = true; silentSince = null; if(speaking){ stopSpeaking(); busy = false; } }
+    const flushSegment = ()=>{
+      const samples = downsample(chunks, ctx.sampleRate, 16000);
+      chunks.length = 0; silentSince = null; startedAt = now;
+      if(samples.length >= 16000*0.3) enqueueUtterance(encodeWAV(samples, 16000));
+    };
+    if(rms > 0.015){
+      if(!heard) startedAt = now;
+      heard = true; silentSince = null;
+      if(speaking){ stopSpeaking(); busy = false; }
+      if(now - startedAt > 25000) flushSegment(); /* 长句自动分段，不丢话 */
+    }
     else if(heard){
       if(silentSince === null) silentSince = now;
-      else if(now - silentSince > 1100){
-        const samples = downsample(chunks, ctx.sampleRate, 16000);
-        chunks.length = 0; heard = false; silentSince = null; startedAt = now;
-        if(busy || samples.length < 16000*0.3) return;
-        busy = true;
-        const pre = addBubble("🎙️ 识别中…","user");
-        setStatus("正在识别…","thinking");
-        try{
-          const text = await transcribe(encodeWAV(samples, 16000));
-          busy = false;
-          if(text) await handleUserText(text, pre);
-          else { pre.remove(); setStatus("没听清，继续说就行","listening"); }
-        }catch(err){
-          busy = false;
-          pre.remove();
-          addBubble("识别出错：" + err.message,"err");
-          setStatus("识别失败，继续说可重试","listening");
-        }
-        return;
-      }
+      else if(now - silentSince > 900){ heard = false; flushSegment(); }
     }
-    if(!heard && now - startedAt > 20000){ chunks.length = 0; startedAt = now; }
+    if(!heard && now - startedAt > 20000){ chunks.length = 0; startedAt = now; } /* 静音只清缓冲，不退出聆听 */
   };
   source.connect(processor); processor.connect(ctx.destination);
 }
@@ -1219,10 +1261,8 @@ async function stopRecording(send){
 }
 $("micBtn").onclick = ()=>{
   if($("engine").value !== "cascade"){ toggleRealtime(); return; }
-  if(rec && alwaysOn){ alwaysOn = false; stopRecording(false); setStatus("已停止连续聆听，点麦克风重新开始"); }
-  else if(rec) stopRecording(true);
-  else if(speaking) $("stopSpeakBtn").click();
-  else { alwaysOn = $("continuous").checked; startRecording(); }
+  if(rec){ alwaysOn = false; stopRecording(false); setStatus("已停止连续对话，点大麦克风重新开始"); }
+  else { alwaysOn = true; $("continuous").checked = true; startRecording(); }
 };
 
 /* ---------- 录音文件兜底（不用浏览器麦克风权限） ---------- */
@@ -1467,6 +1507,8 @@ function saveKeys(showMsg){
   store.set("openaiKey", $("openaiKey").value.trim());
   store.set("qwenKey", $("qwenKey").value.trim());
   store.set("qwenEndpoint", $("qwenEndpoint").value.trim());
+  store.set("gatewayUrl", $("gatewayUrl").value.trim());
+  store.set("gatewayToken", $("gatewayToken").value.trim());
   if(showMsg){
     $("testResult").textContent = "已保存到本机浏览器。";
     $("settings").classList.remove("open");
@@ -1474,7 +1516,7 @@ function saveKeys(showMsg){
   }
 }
 $("saveBtn").onclick = ()=>saveKeys(true);
-["agnesKey","mimoKey","voice","engine","openaiKey","qwenKey","qwenEndpoint"].forEach(id=>$(id).addEventListener("change", ()=>saveKeys(false)));
+["agnesKey","mimoKey","voice","engine","openaiKey","qwenKey","qwenEndpoint","gatewayUrl","gatewayToken"].forEach(id=>$(id).addEventListener("change", ()=>saveKeys(false)));
 $("testBtn").onclick = async ()=>{
   if(!needKeys()) return;
   saveKeys(false);
@@ -1507,6 +1549,8 @@ if(store.get("engine")) $("engine").value = store.get("engine");
 $("openaiKey").value = store.get("openaiKey");
 $("qwenKey").value = store.get("qwenKey");
 $("qwenEndpoint").value = store.get("qwenEndpoint");
+$("gatewayUrl").value = store.get("gatewayUrl");
+$("gatewayToken").value = store.get("gatewayToken");
 restoreRecords();
 showDiag();
 if($("engine").value === "cascade" && (!keys().agnes || !keys().mimo)){
