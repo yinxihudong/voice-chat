@@ -1766,6 +1766,12 @@ $("qwenEndpoint").value = store.get("qwenEndpoint");
 $("gatewayUrl").value = store.get("gatewayUrl");
 $("gatewayToken").value = store.get("gatewayToken");
 window.addEventListener("offline",()=>{ setStatus("网络已断开，任务已保存在本机，恢复后自动重试"); pushDiagError("network","offline"); });
+/* 同步补完：多标签广播 + 切后台/关页面前落盘 + 待下发定时重试网关 */
+try{ const bc=new BroadcastChannel("voice-task-sync"); bc.onmessage=()=>{ loadTasks(); renderTasks(); }; window.__taskBC=bc; }catch(e){}
+function flushSync(){ try{ saveTasks(); saveRecords(); if(window.__taskBC) window.__taskBC.postMessage({t:Date.now()}); }catch(e){} }
+document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="hidden") flushSync(); });
+window.addEventListener("beforeunload",flushSync);
+setInterval(async()=>{ if(!navigator.onLine) return; const q=tasks.filter(x=>x.status==="queued"); if(!q.length) return; let sent=0; for(const t of q){ try{ const gw=await dispatchToGateway(t); if(gw){ t.status=gw.status==="done"?"done":"dispatched"; t.updatedAt=Date.now(); sent++; } }catch(e){} } if(sent){ saveTasks(); renderTasks(); addTaskLog("定时重试送达 "+sent+" 个待下发任务","info","TASK_DISPATCHED",""); } },30000);
 window.addEventListener("online",async()=>{ setStatus("网络已恢复，正在重试待下发任务…","listening");
   loadTasks(); let sent=0;
   for(const t of tasks.filter(x=>x.status==="queued")){ try{ const gw=await dispatchToGateway(t); if(gw){ t.status=gw.status==="done"?"done":"dispatched"; t.updatedAt=Date.now(); sent++; } }catch(e){ pushDiagError("gateway-retry",e.message); } }
