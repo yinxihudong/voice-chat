@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- barge-opt-20261219：候选即压低朗读音量(ducking)+高概率帧加权确认+误报自动恢复音量，部署后查此注释确认线上为新版 -->
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -186,7 +187,7 @@
 <details class="help">
   <summary>怎么用？点开看帮助</summary>
   <p>1. 第一次用：点右上角「设置」，填 Agnes 和 MiMo 两个 Key 并保存（只存在本机浏览器）。</p>
-  <p>朗读时开口即可打断（需持续说约0.2秒，咳嗽不会误停）。用扬声器外放时回声可能干扰识别，戴耳机效果最好。</p>
+  <p>朗读时开口即可打断：一开口朗读声立刻变小，确认是你说话后马上停播（约0.1秒），你这句话会完整被听进去；咳嗽、短促杂音不会误停，音量会自动恢复（打断优化版 2026-12-19）。用扬声器外放时回声可能干扰识别，戴耳机效果最好。</p>
   <p>2. 点中间大麦克风一次即进入连续对话：持续聆听，停顿自动发送，回复流式朗读，朗读时开口可打断，之后自动继续听；再点一次麦克风停止。长句会自动分段识别，长时间不说话也不会退出。</p>
   <p>3. 下发任务：说「下发任务 加内容」即自动登记下发并语音回报，不用再确认；说「取消」撤回最近一个，说「查询状态」查看进度。</p>
   <p>4. 设置里填专家组网关地址（https://voice-gateway.kongjianzongduo.workers.dev，已预填）+Token 后，任务自动送达服务器，Muse 侧拉取分派专家组；没填时点「复制任务清单给 Muse」粘贴到主聊天，专家组同样执行。</p>
@@ -663,28 +664,61 @@ let currentAudio = null, speakGen = 0, turnCtrl = null, playResolve = null;
 /* 打断优化：回声抑制约束（关自动增益，避免把扬声器回声放大成“人声”） */
 const MIC_CONSTRAINTS = {audio:{channelCount:1, echoCancellation:true, noiseSuppression:true, autoGainControl:false}};
 const getMicStream = ()=>navigator.mediaDevices.getUserMedia(MIC_CONSTRAINTS);
-/* 确认式打断：朗读中需持续人声概率达标才停播，咳嗽/回声尖峰不误打断；
-   达标约 5 帧（legacy 帧约32ms）即停，停播延迟可测并显示。 */
+/* 确认式打断 + 候选即压低音量（ducking，barge-opt-20261219）：
+   疑似开口的第一帧就把朗读音量压到 0.15，体感上立刻“让路”，不必等确认；
+   确认是持续人声才真正停播，误报（咳嗽/回声尖峰）则平滑恢复音量。
+   确认计分：人声概率 ≥0.85 的强帧计 2 分、≥0.6 计 1 分，满 5 分且至少
+   3 帧（legacy 帧约32ms）即停播——真开口约 3 帧/约64~96ms 停播（旧版固定
+   5 帧约160ms）；单/双帧咳嗽尖峰最高 4 分且帧数不足，永不误停；低概率帧
+   扣 2 分，间歇回声攒不满分。连续 3 帧低概率且分数归零判定误报并恢复。 */
 const BARGE_PROB = 0.6, BARGE_FRAMES = 5;
-let bargeHighFrames = 0, bargeCandidateAt = 0, bargeFramesSeen = false, bargeTimer = null;
+const BARGE_STRONG_PROB = 0.85, BARGE_MIN_FRAMES = 3, BARGE_DUCK_VOLUME = 0.15;
+let bargeHighFrames = 0, bargeFrameCount = 0, bargeLowFrames = 0;
+let bargeCandidateAt = 0, bargeFramesSeen = false, bargeTimer = null;
+/* duckVolume 是当前目标音量的单一事实来源：句间切换时新 audio 直接套用它，
+   恢复/压低的渐变也始终作用于 currentAudio，不会新句忽大忽小或恢复不了。 */
+let ducked = false, duckVolume = 1, duckRamp = null;
+function rampDuckTo(target, step){
+  if(duckRamp){ clearInterval(duckRamp); duckRamp = null; }
+  duckRamp = setInterval(()=>{
+    const diff = target - duckVolume;
+    if(Math.abs(diff) <= step){ duckVolume = target; clearInterval(duckRamp); duckRamp = null; }
+    else duckVolume += Math.sign(diff) * step;
+    if(currentAudio){ try{ currentAudio.volume = duckVolume; }catch(e){} }
+  }, 15);
+}
+function setDuck(on){
+  ducked = on;
+  /* 压低要快（每步0.3，约3步/45ms 到位），恢复要平滑（每步0.06，约210ms），避免音量跳变 */
+  rampDuckTo(on ? BARGE_DUCK_VOLUME : 1, on ? 0.3 : 0.06);
+}
+function resetDuck(){
+  if(duckRamp){ clearInterval(duckRamp); duckRamp = null; }
+  ducked = false; duckVolume = 1;
+}
 function confirmBargeIn(){
   if(!speaking) return;
   const ms = bargeCandidateAt ? Math.round(performance.now() - bargeCandidateAt) : 0;
-  bargeHighFrames = 0; bargeCandidateAt = 0;
+  bargeHighFrames = 0; bargeFrameCount = 0; bargeLowFrames = 0; bargeCandidateAt = 0;
   if(bargeTimer){ clearTimeout(bargeTimer); bargeTimer = null; }
   stopSpeaking(); busy = false;
   setStatus("已打断（停播约 " + ms + "ms），正在听你说话…","listening");
 }
 function bargeCandidate(){
   if(!speaking || bargeCandidateAt) return;
-  bargeCandidateAt = performance.now(); bargeHighFrames = 0;
+  bargeCandidateAt = performance.now();
+  bargeHighFrames = 0; bargeFrameCount = 0; bargeLowFrames = 0;
+  setDuck(true); /* 候选即压低：还没确认停播，朗读声先变小 */
   setStatus("听到你开口…","listening");
   /* 旧版 VAD 若无逐帧回调，260ms 后兜底停播；有逐帧回调则只认持续人声 */
   bargeTimer = setTimeout(()=>{ if(!bargeFramesSeen) confirmBargeIn(); }, 260);
 }
-function bargeCancel(){
-  bargeHighFrames = 0; bargeCandidateAt = 0;
+/* restoreVolume=false 用于停播路径（音频即将丢弃，只清状态不恢复） */
+function bargeCancel(restoreVolume){
+  const wasCandidate = !!bargeCandidateAt;
+  bargeHighFrames = 0; bargeFrameCount = 0; bargeLowFrames = 0; bargeCandidateAt = 0;
   if(bargeTimer){ clearTimeout(bargeTimer); bargeTimer = null; }
+  if(wasCandidate && restoreVolume !== false && ducked) setDuck(false);
 }
 function playBlob(blob, gen){
   if(gen !== speakGen) return Promise.resolve(); /* 已打断的句子绝不播出 */
@@ -692,11 +726,12 @@ function playBlob(blob, gen){
     const url = URL.createObjectURL(blob);
     const audio = new Audio(url);
     audio.preload = "auto";
+    audio.volume = duckVolume; /* 句间切换套用当前 duck 音量：候选压低中换句不突然变响，恢复中换句不忽大忽小 */
     currentAudio = audio;
     playResolve = ()=>{ URL.revokeObjectURL(url); resolve(); };
     audio.onended = ()=>{ if(playResolve){ const r = playResolve; playResolve = null; r(); } };
     audio.onerror = audio.onended;
-    setStatus("正在朗读…（开口或点「停止朗读」可打断）","speaking");
+    if(!ducked) setStatus("正在朗读…（开口或点「停止朗读」可打断）","speaking");
     audio.play().catch(()=>{ if(playResolve){ const r = playResolve; playResolve = null; r(); } });
   });
 }
@@ -739,6 +774,7 @@ function createTtsQueue(gen, ctrl){
 async function speak(text){
   const gen = ++speakGen;
   turnCtrl = new AbortController();
+  bargeCancel(false); resetDuck(); /* 新一轮朗读从全音量开始，不继承上一轮的压低状态 */
   speaking = true; stopFlag = false;
   const queue = createTtsQueue(gen, turnCtrl);
   chunkText(text).forEach(s=>queue.push(s));
@@ -746,10 +782,10 @@ async function speak(text){
   finally{ if(gen === speakGen){ speaking = false; currentAudio = null; } }
 }
 function stopSpeaking(){
-  speakGen++;
+  speakGen++; /* 在途预取/排队句子凭 gen 不再播出，确认打断后不串话 */
   stopFlag = true;
   if(turnCtrl){ turnCtrl.abort(); turnCtrl = null; }
-  bargeCancel();
+  bargeCancel(false); resetDuck();
   if(currentAudio){
     try{ currentAudio.pause(); currentAudio.muted = true;
       currentAudio.removeAttribute("src"); currentAudio.load(); }catch(e){}
@@ -1215,6 +1251,7 @@ async function handleUserText(text, preBubble){
   const botBubble = addBubble("思考中…","bot");
   const gen = ++speakGen;
   turnCtrl = new AbortController();
+  bargeCancel(false); resetDuck(); /* 新一轮回复从全音量开始，不继承上一轮的压低状态 */
   speaking = true; stopFlag = false;
   const queue = createTtsQueue(gen, turnCtrl);
   try{
@@ -1340,13 +1377,28 @@ async function startRecording(){
         onFrameProcessed: (probs)=>{
           drawWave(probs && probs.isSpeech ? probs.isSpeech : 0);
           bargeFramesSeen = true;
-          if(!speaking){ bargeHighFrames = 0; return; }
-          if(probs && probs.isSpeech >= BARGE_PROB){
-            if(!bargeCandidateAt) bargeCandidate();
-            if(++bargeHighFrames >= BARGE_FRAMES) confirmBargeIn();
-          } else bargeHighFrames = 0; /* 人声不持续（咳嗽/回声）不打断 */
+          if(!speaking){ if(bargeCandidateAt) bargeCancel(); return; } /* 朗读自然结束时清掉残留候选并恢复音量 */
+          const p = probs && probs.isSpeech ? probs.isSpeech : 0;
+          if(p >= BARGE_PROB){
+            if(!bargeCandidateAt) bargeCandidate(); /* 第一帧即压低朗读音量 */
+            bargeLowFrames = 0; bargeFrameCount++;
+            bargeHighFrames += p >= BARGE_STRONG_PROB ? 2 : 1; /* 强人声帧加权，真开口约3帧停播 */
+            if(bargeHighFrames >= BARGE_FRAMES && bargeFrameCount >= BARGE_MIN_FRAMES) confirmBargeIn();
+          } else if(bargeCandidateAt){
+            /* 人声不持续（咳嗽/回声尖峰）：扣分，连续3帧低概率且分数归零判定误报，恢复音量继续朗读 */
+            bargeHighFrames = Math.max(0, bargeHighFrames - 2);
+            if(++bargeLowFrames >= 3 && bargeHighFrames === 0){
+              bargeCancel();
+              setStatus("正在朗读…（开口或点「停止朗读」可打断）","speaking");
+            }
+          }
         },
-        onVADMisfire: ()=>{ bargeCancel(); setStatus("刚才那句太短或太轻，没听清，再说一次","listening"); },
+        onVADMisfire: ()=>{
+          const wasSpeaking = speaking;
+          bargeCancel(); /* 误报恢复音量 */
+          if(wasSpeaking) setStatus("正在朗读…（开口或点「停止朗读」可打断）","speaking");
+          else setStatus("刚才那句太短或太轻，没听清，再说一次","listening");
+        },
         onSpeechStart: ()=>{
           if(speaking) bargeCandidate(); /* 确认持续人声后停播，这句话进队列不丢 */
           else setStatus("正在听你说话…","listening");
@@ -1413,7 +1465,7 @@ async function startEnergyRecording(){
   const source = ctx.createMediaStreamSource(stream);
   const processor = ctx.createScriptProcessor(4096, 1, 1);
   const chunks = [];
-  let heard = false, silentSince = null, startedAt = Date.now(), loudSince = null;
+  let heard = false, silentSince = null, startedAt = Date.now(), loudSince = null, loudQuiet = 0;
   energyRec = {stream, ctx, source, processor};
   rec = true; vadOn = true;
   $("micBtn").classList.add("rec"); $("micBtn").textContent = "⏹️";
@@ -1432,13 +1484,19 @@ async function startEnergyRecording(){
       chunks.length = 0; silentSince = null; startedAt = now;
       if(samples.length >= 16000*0.3) enqueueUtterance(encodeWAV(samples, 16000));
     };
+    /* 备用模式同样 ducking：候选已压低音量；连续2块不响判定误报，恢复音量继续朗读 */
+    if(speaking && bargeCandidateAt && rms <= 0.025){
+      if(++loudQuiet >= 2){ loudSince = null; loudQuiet = 0; bargeCancel();
+        setStatus("正在朗读…（开口或点「停止朗读」可打断）","speaking"); }
+    } else if(rms > 0.025) loudQuiet = 0;
     if(rms > 0.015){
       if(!heard) startedAt = now;
       heard = true; silentSince = null;
       if(speaking){
-        /* 备用模式无 VAD 概率：响度更高且持续约180ms才打断，防咳嗽/回声误停 */
+        /* 备用模式无 VAD 概率：响度更高且持续约160ms（3块音频）才停播，防咳嗽/回声误停；
+           候选第一块已压低音量，体感延迟不靠缩短确认硬凑 */
         if(rms > 0.025){ if(loudSince === null){ loudSince = now; bargeCandidate(); }
-          else if(now - loudSince >= 180) confirmBargeIn(); }
+          else if(now - loudSince >= 160) confirmBargeIn(); }
         else loudSince = null;
       }
       if(now - startedAt > 25000) flushSegment(); /* 长句自动分段，不丢话 */
