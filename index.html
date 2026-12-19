@@ -985,11 +985,42 @@ async function dispatchToGateway(task){
   const headers = {"Content-Type":"application/json"};
   const token = $("gatewayToken").value.trim();
   if(token) headers["Authorization"] = "Bearer " + token;
-  return await fetchJSON(url, {
+  const gw = await fetchJSON(url, {
     method:"POST", headers:headers,
     body:JSON.stringify({command:"dispatch_task", name:task.name,
       description:task.content || task.name, idempotency_key:task.id})
   }, API_TIMEOUT_MS);
+  if(gw && gw.task_id) task.gwTaskId = gw.task_id; /* 记录网关 task_id，结果回传轮询靠它匹配 */
+  return gw;
+}
+/* 结果回传播报：每5秒轮询网关已完成任务，自己下发且带 result 未播报的，语音播报+显示 */
+let resultPolling = false;
+async function pollTaskResults(){
+  if(resultPolling || busy || speaking || !navigator.onLine) return;
+  const base = $("gatewayUrl").value.trim().replace(/\/+$/,"");
+  const token = $("gatewayToken").value.trim();
+  if(!base || !token) return; /* 无 Token 不轮询 */
+  resultPolling = true;
+  try{
+    const url = (/\/tasks$/.test(base) ? base : base + "/tasks") + "?status=done&limit=200";
+    const data = await fetchJSON(url, {headers:{"Authorization":"Bearer " + token}}, API_TIMEOUT_MS);
+    let announced = [];
+    try{ announced = JSON.parse(store.get("announcedResultsV1") || "[]"); }catch(e){}
+    if(!Array.isArray(announced)) announced = [];
+    loadTasks();
+    for(const remote of (data.tasks || [])){
+      if(!remote || !remote.result || announced.includes(remote.task_id)) continue;
+      const local = tasks.find(t=>t.gwTaskId === remote.task_id || t.id === remote.idempotency_key);
+      if(!local) continue; /* 只播报自己下发的 */
+      announced.push(remote.task_id);
+      try{ store.set("announcedResultsV1", JSON.stringify(announced.slice(-200))); }catch(e){}
+      local.status = "done"; local.updatedAt = Date.now(); saveTasks();
+      const text = "任务结果：「" + (local.name || remote.name || "") + "」" + remote.result;
+      addTaskLog("任务结果已回传：「" + local.name + "」" + remote.result, "info", "TASK_RESULT", "");
+      await taskReply(text, text);
+    }
+  }catch(e){ /* 轮询失败静默，下轮再试 */ }
+  finally{ resultPolling = false; }
 }
 /* 任务回复：气泡+记录，语音复用现有 speak()（MiMo TTS）；没填 MiMo Key 时只有文字 */
 async function taskReply(bubbleText, voiceText){
@@ -1829,6 +1860,7 @@ try{ const bc=new BroadcastChannel("voice-task-sync"); bc.onmessage=()=>{ loadTa
 function flushSync(){ try{ saveTasks(); saveRecords(); if(window.__taskBC) window.__taskBC.postMessage({t:Date.now()}); }catch(e){} }
 document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="hidden") flushSync(); });
 window.addEventListener("beforeunload",flushSync);
+setInterval(pollTaskResults, 5000); setTimeout(pollTaskResults, 2000);
 setInterval(async()=>{ if(!navigator.onLine) return; const q=tasks.filter(x=>x.status==="queued"); if(!q.length) return; let sent=0; for(const t of q){ try{ const gw=await dispatchToGateway(t); if(gw){ t.status=gw.status==="done"?"done":"dispatched"; t.updatedAt=Date.now(); sent++; } }catch(e){} } if(sent){ saveTasks(); renderTasks(); addTaskLog("定时重试送达 "+sent+" 个待下发任务","info","TASK_DISPATCHED",""); } },30000);
 window.addEventListener("online",async()=>{ setStatus("网络已恢复，正在重试待下发任务…","listening");
   loadTasks(); let sent=0;
