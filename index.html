@@ -164,6 +164,8 @@
     <button type="button" class="exampleBtn" data-text="确认">示例：确认</button>
     <button type="button" class="exampleBtn" data-text="查询状态">示例：查询状态</button>
     <button type="button" class="exampleBtn" data-text="取消">示例：取消</button>
+    <button type="button" class="exampleBtn" data-text="东京天气怎么样">示例：东京天气怎么样</button>
+    <button type="button" class="exampleBtn" data-text="两个骰子出7点概率">示例：两个骰子出7点概率</button>
   </div>
   <div id="diag"></div>
 </div>
@@ -1043,6 +1045,125 @@ function estimateDivision(name){
   for(const r of rules) if(r[0].test(n)) return {team:r[1], eta:r[2]};
   return {team:"任务编排组牵头，按需拉专家", eta:"先拆解再并行推进"};
 }
+/* ---------- 天气联网问答：Open-Meteo 免费接口，纯前端 fetch，无 Key ---------- */
+const WEATHER_CITIES = {
+  "东京":[35.6762,139.6503,"Asia/Tokyo"],"大阪":[34.6937,135.5023,"Asia/Tokyo"],
+  "京都":[35.0116,135.7681,"Asia/Tokyo"],"北京":[39.9042,116.4074,"Asia/Shanghai"],
+  "上海":[31.2304,121.4737,"Asia/Shanghai"],"广州":[23.1291,113.2644,"Asia/Shanghai"],
+  "深圳":[22.5431,114.0579,"Asia/Shanghai"],"杭州":[30.2741,120.1551,"Asia/Shanghai"],
+  "成都":[30.5728,104.0668,"Asia/Shanghai"],"西安":[34.3416,108.9398,"Asia/Shanghai"],
+  "商丘":[34.4143,115.6561,"Asia/Shanghai"],"郑州":[34.7466,113.6254,"Asia/Shanghai"],
+  "香港":[22.3193,114.1694,"Asia/Hong_Kong"],"台北":[25.033,121.5654,"Asia/Taipei"],
+  "首尔":[37.5665,126.978,"Asia/Seoul"],"新加坡":[1.3521,103.8198,"Asia/Singapore"],
+  "伦敦":[51.5074,-0.1278,"Europe/London"],"纽约":[40.7128,-74.006,"America/New_York"]
+};
+const WMO_CN = {0:"晴",1:"大部晴朗",2:"多云",3:"阴",45:"雾",48:"雾凇",51:"小毛毛雨",53:"毛毛雨",55:"大毛毛雨",56:"冻毛毛雨",57:"大冻毛毛雨",61:"小雨",63:"中雨",65:"大雨",66:"冻雨",67:"大冻雨",71:"小雪",73:"中雪",75:"大雪",77:"雪粒",80:"小阵雨",81:"阵雨",82:"大阵雨",85:"小阵雪",86:"大阵雪",95:"雷阵雨",96:"雷阵雨伴小冰雹",99:"雷阵雨伴大冰雹"};
+function parseWeatherQuery(raw){
+  const t = String(raw||"").trim().replace(/[。！？!?]+$/,"");
+  if(!/天气/.test(t)) return null;
+  if(!/(查|查询|看|怎么样|如何|怎样|预报|几度|下雨|带伞)/.test(t) &&
+     !Object.keys(WEATHER_CITIES).some(n=>t.includes(n))) return null; /* 闲聊提天气不拦截 */
+  if(/下发任务|创建任务/.test(t)) return null; /* 下发任务查天气仍走任务 */
+  let city = null;
+  for(const name of Object.keys(WEATHER_CITIES)) if(t.includes(name)){ city = name; break; }
+  if(!city){
+    const m = t.match(/(?:查一下|查询|查|看一下|看看)?\s*([\u4e00-\u9fa5A-Za-z]{2,10}?)(?:的)?(?:今天|明天|现在)?天气/) ||
+              t.match(/天气(?:怎么样|如何|怎样)?[，,、\s]*([\u4e00-\u9fa5A-Za-z]{2,10})/);
+    if(m) city = m[1].replace(/^(今天|明天|现在|的)+/,"").replace(/(今天|明天|现在|的)+$/,"");
+  }
+  return {city: city || "东京", tomorrow: /明天/.test(t)};
+}
+async function fetchWeatherVoice(city, tomorrow){
+  let loc = WEATHER_CITIES[city] ? [WEATHER_CITIES[city][0], WEATHER_CITIES[city][1], WEATHER_CITIES[city][2], city] : null;
+  if(!loc){
+    const g = await fetchJSON("https://geocoding-api.open-meteo.com/v1/search?name=" +
+      encodeURIComponent(city) + "&count=1&language=zh&format=json", {}, 8000);
+    const r = g && g.results && g.results[0];
+    if(!r) throw new Error("找不到城市「" + city + "」，换个城市名试试。");
+    loc = [r.latitude, r.longitude, r.timezone || "auto", city];
+  }
+  const url = "https://api.open-meteo.com/v1/forecast?latitude=" + loc[0] + "&longitude=" + loc[1] +
+    "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m" +
+    "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
+    "&timezone=" + encodeURIComponent(loc[2]) + "&forecast_days=2";
+  const d = await fetchJSON(url, {}, 8000);
+  const num = v => (v === null || v === undefined) ? "未知" : Math.round(v);
+  const cond = c => WMO_CN[c] || "未知天气";
+  const daily = d.daily || {}, i = tomorrow ? 1 : 0;
+  const precip = (daily.precipitation_probability_max || [])[i];
+  let voice;
+  if(tomorrow){
+    voice = loc[3] + "明天" + cond((daily.weather_code||[])[i]) + "，最高" + num((daily.temperature_2m_max||[])[i]) +
+      "度，最低" + num((daily.temperature_2m_min||[])[i]) + "度" +
+      (precip != null ? "，降水概率最高" + num(precip) + "%" + (precip >= 50 ? "，出门记得带伞" : "") : "") + "。";
+  }else{
+    const cur = d.current || {};
+    voice = loc[3] + "现在" + cond(cur.weather_code) + "，气温" + num(cur.temperature_2m) + "度，体感" +
+      num(cur.apparent_temperature) + "度，湿度" + num(cur.relative_humidity_2m) + "%。今天" +
+      cond((daily.weather_code||[])[0]) + "，最高" + num((daily.temperature_2m_max||[])[0]) + "度，最低" +
+      num((daily.temperature_2m_min||[])[0]) + "度" +
+      (precip != null ? "，降水概率最高" + num(precip) + "%" + (precip >= 50 ? "，出门记得带伞" : "") : "") + "。";
+  }
+  return voice;
+}
+async function handleWeatherQuery(text, q, preBubble){
+  busy = true;
+  if(preBubble){ preBubble.textContent = text; recordMessage("user", text); }
+  else addBubble(text, "user", true);
+  setStatus("正在查天气…", "thinking");
+  try{
+    const voice = await fetchWeatherVoice(q.city, q.tomorrow);
+    addTaskLog("天气查询：" + voice, "info", "WEATHER", text);
+    await taskReply(voice + "\n（数据：Open-Meteo）", voice);
+  }catch(e){
+    await taskReply("天气没查到：" + e.message, "天气没查到，" + e.message);
+  }finally{
+    busy = false;
+    setStatus(alwaysOn ? "连续聆听中…直接说话" : "点大麦克风开始连续对话", alwaysOn ? "listening" : "");
+    if(alwaysOn && !micFailed && !vadOn) setTimeout(startRecording, 150);
+  }
+}
+/* ---------- 骰子概率问答：本地计算，只算概率不预测 ---------- */
+function parseDiceQuery(raw){
+  const t = String(raw||"").trim();
+  if(!/骰子|色子/.test(t) || /下发任务|创建任务/.test(t)) return null;
+  const cn = {"一":1,"二":2,"两":2,"三":3,"四":4,"五":5,"六":6};
+  const m = t.match(/(\d+|[一二两三四五六])\s*(?:个|颗)?骰子/) || t.match(/骰子/);
+  let n = 2;
+  if(m && m[1]) n = cn[m[1]] || parseInt(m[1], 10) || 2;
+  n = Math.min(Math.max(n, 1), 6);
+  const sumM = t.match(/(?:出|掷出|摇出|和为|点数)\s*(\d{1,2})/);
+  return {n:n, target: sumM ? parseInt(sumM[1], 10) : null};
+}
+async function handleDiceQuery(text, q, preBubble){
+  busy = true;
+  if(preBubble){ preBubble.textContent = text; recordMessage("user", text); }
+  else addBubble(text, "user", true);
+  /* 理论分布：卷积 */
+  let dist = {0:1};
+  for(let i=0;i<q.n;i++){
+    const next = {};
+    for(const s in dist) for(let f=1;f<=6;f++) next[+s+f] = (next[+s+f]||0) + dist[s]/6;
+    dist = next;
+  }
+  const sums = Object.keys(dist).map(Number).sort((a,b)=>a-b);
+  const best = sums.reduce((a,b)=>dist[b]>dist[a]?b:a, sums[0]);
+  let voice, detail;
+  if(q.target !== null){
+    const p = dist[q.target] || 0;
+    voice = q.n + "个骰子掷出" + q.target + "点的概率是" + (p*100).toFixed(2) + "%。随机不可预测，这只是概率，不是预测。";
+    detail = voice;
+  }else{
+    voice = q.n + "个骰子点数和从" + sums[0] + "到" + sums[sums.length-1] + "，最常见的是" + best +
+      "点，概率" + (dist[best]*100).toFixed(1) + "%，期望值" + (q.n*3.5) + "。随机不可预测，我只算概率，不做预测。";
+    detail = voice + "\n分布：" + sums.map(s=>s+"点 "+(dist[s]*100).toFixed(2)+"%").join("，");
+  }
+  addTaskLog("骰子概率：" + voice, "info", "DICE", text);
+  await taskReply(detail, voice);
+  busy = false;
+  setStatus(alwaysOn ? "连续聆听中…直接说话" : "点大麦克风开始连续对话", alwaysOn ? "listening" : "");
+  if(alwaysOn && !micFailed && !vadOn) setTimeout(startRecording, 150);
+}
 async function handleTaskCommand(text, intent, preBubble){
   busy = true;
   if(preBubble){ preBubble.textContent = text; recordMessage("user", text); }
@@ -1258,6 +1379,10 @@ async function handleTaskCommand(text, intent, preBubble){
 /* ---------- 对话主流程 ---------- */
 async function handleUserText(text, preBubble){
   if(busy || !text) return;
+  const weatherQ = parseWeatherQuery(text);
+  if(weatherQ){ await handleWeatherQuery(text, weatherQ, preBubble); return; }
+  const diceQ = parseDiceQuery(text);
+  if(diceQ){ await handleDiceQuery(text, diceQ, preBubble); return; }
   if($("taskMode").checked){
     const intent = parseTaskCommand(text);
     if(intent){ await handleTaskCommand(text, intent, preBubble); return; }
